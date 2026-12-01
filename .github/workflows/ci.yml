@@ -1,0 +1,204 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - develop
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ruff:
+    name: Ruff
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ruff format check
+        run: |
+          docker run --rm --entrypoint ruff \
+            -v "${{ github.workspace }}:/code:ro" \
+            -w /code \
+            eeacms/ruff format --check --diff --exclude Extensions,extensions,skins --config /ruff.toml
+
+      - name: Ruff lint check
+        run: |
+          docker run --rm --entrypoint ruff \
+            -v "${{ github.workspace }}:/code:ro" \
+            -w /code \
+            eeacms/ruff check --exclude Extensions,extensions,skins --config /ruff.toml
+
+  web-lint:
+    name: JS & CSS Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: JS Hint
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/code/eea.api.dataconnector:ro" \
+            eeacms/jshint
+
+      - name: CSS Lint
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/code/eea.api.dataconnector:ro" \
+            eeacms/csslint
+
+      - name: JS Lint
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/code/eea.api.dataconnector:ro" \
+            eeacms/jslint4java
+
+  zptlint:
+    name: ZPT Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run zptlint
+        run: |
+          docker run --rm --entrypoint /bin/bash \
+            -v "${{ github.workspace }}:/plone/instance/src/eea.api.dataconnector:ro" \
+            -w /plone/instance \
+            eeacms/plone-test:4 -c \
+            'find src -regex ".*\.[c|z]*pt" -print0 | xargs -0 -r bin/zptlint'
+
+  i18n:
+    name: i18n
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run i18ndude
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/code/eea.api.dataconnector:ro" \
+            eeacms/i18ndude
+
+  package:
+    name: Package & RST check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and check metadata
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --sdist
+          twine check dist/*
+
+  tests:
+    name: Tests (Plone 6 & Python 3)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Plone 6 test suite with coverage
+        run: |
+          mkdir -p "${{ runner.temp }}/pkg" "${{ runner.temp }}/coverage"
+          cp -a . "${{ runner.temp }}/pkg/"
+          docker run --rm \
+            -e DEVELOP="src/eea.api.dataconnector" \
+            -v "${{ runner.temp }}/pkg:/app/src/eea.api.dataconnector" \
+            -v "${{ runner.temp }}/coverage:/app/coverage" \
+            eeacms/plone-test:6
+
+      - name: Publish test and coverage summary
+        if: always()
+        run: |
+          python3 - "${{ runner.temp }}/coverage" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cov_dir = sys.argv[1]
+          xml_files = sorted(
+              glob.glob(
+                  os.path.join(cov_dir, "junit-results", "testreports", "*.xml")
+              )
+          )
+          tests = failures = errors = skipped = 0
+          problem_cases = []
+          for path in xml_files:
+              root = ET.parse(path).getroot()
+              tests += int(root.attrib.get("tests", 0))
+              failures += int(root.attrib.get("failures", 0))
+              errors += int(root.attrib.get("errors", 0))
+              skipped += int(root.attrib.get("skipped", 0))
+              for case in root.findall("testcase"):
+                  for tag in ("failure", "error"):
+                      node = case.find(tag)
+                      if node is not None:
+                          msg = (node.attrib.get("message") or "").splitlines()[:1]
+                          suffix = f": {msg[0]}" if msg else ""
+                          problem_cases.append(
+                              f"- **{tag}** `{case.attrib.get('classname')}.{case.attrib.get('name')}`{suffix}"
+                          )
+
+          print("### Plone 6 & Python 3 Tests")
+          print()
+          if xml_files:
+              print(
+                  f"- **Total:** {tests} | **Failures:** {failures} | **Errors:** {errors} | **Skipped:** {skipped}"
+              )
+          else:
+              print("- No JUnit test reports were produced.")
+
+          cov_xml = os.path.join(cov_dir, "coverage.xml")
+          if os.path.isfile(cov_xml):
+              cov_root = ET.parse(cov_xml).getroot()
+              rate = float(cov_root.attrib.get("line-rate", 0.0)) * 100
+              covered = cov_root.attrib.get("lines-covered", "?")
+              valid = cov_root.attrib.get("lines-valid", "?")
+              print(f"- **Line coverage:** {rate:.1f}% ({covered}/{valid})")
+
+          if problem_cases:
+              print()
+              print("#### Failing tests")
+              print()
+              for line in problem_cases:
+                  print(line)
+          PY
+
+      - name: Upload test and coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: plone6-test-reports
+          path: ${{ runner.temp }}/coverage
+          if-no-files-found: ignore
+
+  gitflow-pr:
+    name: Pull Request (branch guard)
+    if: github.event_name == 'pull_request' && github.base_ref == 'master'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify PR source branch
+        run: |
+          if [[ "${{ github.head_ref }}" != "develop" && "${{ github.head_ref }}" != hotfix* ]]; then
+            echo "PR targeting master must come from develop or a hotfix* branch (got: ${{ github.head_ref }})"
+            exit 1
+          fi
