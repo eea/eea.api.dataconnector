@@ -28,14 +28,14 @@ jobs:
           docker run --rm --entrypoint ruff \
             -v "${{ github.workspace }}:/code:ro" \
             -w /code \
-            eeacms/ruff format --check --diff --exclude Extensions,extensions,skins --config /ruff.toml
+            eeacms/ruff format --no-cache --check --diff --exclude Extensions,extensions,skins --config /ruff.toml
 
       - name: Ruff lint check
         run: |
           docker run --rm --entrypoint ruff \
             -v "${{ github.workspace }}:/code:ro" \
             -w /code \
-            eeacms/ruff check --exclude Extensions,extensions,skins --config /ruff.toml
+            eeacms/ruff check --no-cache --exclude Extensions,extensions,skins --config /ruff.toml
 
   web-lint:
     name: JS & CSS Lint
