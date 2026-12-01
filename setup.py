@@ -76,6 +76,7 @@ setup(
         "XlsxWriter",
         "collective.folderishtypes",
         "eea.schema.slate",
+        "urllib3",
         "zExceptions >= 3.3",
     ],
     extras_require={

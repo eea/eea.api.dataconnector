@@ -15,9 +15,9 @@ Changelog
   when empty - refs #310184
   [razvanMiu]
 * Fix: Discodata transport failures and HTTP 5xx answers open a per-endpoint or
-  per-query circuit breaker for 15.0 seconds, tuned by
-  ``DISCODATA_CIRCUIT_COOLDOWN``, so one slow statement cannot exhaust every
-  connector - refs #310184
+  per-statement circuit breaker for 15.0 seconds, tuned by
+  ``DISCODATA_CIRCUIT_COOLDOWN`` (``0`` disables them), so one slow statement
+  cannot exhaust every connector - refs #310184
   [razvanMiu]
 
 13.0 - (2026-08-18)

@@ -7,6 +7,7 @@ raises after the response headers arrived.
 """
 
 import copy
+import logging
 import os
 import socket
 import threading
@@ -23,7 +24,10 @@ from zope.component.testing import setUp as componentSetUp
 from zope.component.testing import tearDown as componentTearDown
 
 from eea.api.dataconnector import breaker
-from eea.api.dataconnector.adapter import DataProviderForConnectors
+from eea.api.dataconnector.adapter import (
+    DataProviderForConnectors,
+    _query_identity,
+)
 from eea.api.dataconnector.exceptions import (
     BadGateway,
     DiscodataProviderError,
@@ -235,6 +239,39 @@ class ClientParametersTest(ProviderTestBase):
         self.assertEqual(data["results"], {"a": [1]})
 
 
+class FilteredStatementTest(ProviderTestBase):
+    """Every filter variant of one statement shares a single circuit.
+
+    A virtual page asks for its own entity, so the formatted WHERE differs per
+    page while the stored statement stays the same.
+    """
+
+    endpoint = "https://discodata.example.com/sql"
+
+    def _parse(self, context, request):
+        sql = copy.deepcopy(SQL)
+        entity = (self.forms.get(id(request)) or {}).get("site_id")
+        sql["form"] = {"site_id": entity}
+        sql["query"] = {
+            "select": "*",
+            "from": "t",
+            "where": {"eq": ["site_id", entity]},
+        }
+        return sql
+
+    def test_entity_filters_share_one_circuit(self):
+        slow = patch(
+            f"{MODULE}.requests.post", side_effect=requests.ReadTimeout("slow")
+        )
+        with slow as post:
+            with self.assertRaises(GatewayTimeout):
+                _ = self._provider(self.endpoint, form={"site_id": "A"}).provided_data
+            with self.assertRaises(GatewayTimeout):
+                _ = self._provider(self.endpoint, form={"site_id": "B"}).provided_data
+
+        self.assertEqual(post.call_count, 1)
+
+
 class HalfOpenTest(ProviderTestBase):
     """After the cooldown, one request probes Discodata while the rest fail fast.
 
@@ -288,6 +325,153 @@ class HalfOpenTest(ProviderTestBase):
                 visitor.join(5)
 
         self.assertEqual(calls_while_probing, 1)
+
+
+class ProbeHoldTest(ProviderTestBase):
+    """A running probe holds its circuit, however long the call takes."""
+
+    endpoint = "https://discodata.example.com/sql"
+    env: ClassVar[dict] = {"DISCODATA_CIRCUIT_COOLDOWN": "0.1"}
+
+    def test_probe_outliving_the_cooldown_blocks_new_requests(self):
+        slow = patch(
+            f"{MODULE}.requests.post", side_effect=requests.ReadTimeout("slow")
+        )
+        with slow, self.assertRaises(GatewayTimeout):
+            _ = self._provider(self.endpoint).provided_data
+        time.sleep(0.15)
+
+        probing = threading.Event()
+        release = threading.Event()
+        upstream_calls = []
+
+        def hanging_post(endpoint, data, timeout):
+            upstream_calls.append(endpoint)
+            probing.set()
+            release.wait(5)
+            return ROWS
+
+        def visit():
+            try:
+                _ = self._provider(self.endpoint).provided_data
+            except DiscodataProviderError:
+                pass
+
+        with patch(f"{MODULE}.requests.post", side_effect=hanging_post):
+            probe = threading.Thread(target=visit)
+            probe.start()
+            self.assertTrue(probing.wait(5))
+            time.sleep(0.25)
+            with self.assertRaises(GatewayTimeout):
+                _ = self._provider(self.endpoint).provided_data
+            release.set()
+            probe.join(5)
+
+        self.assertEqual(upstream_calls, [self.endpoint])
+
+
+class ProbeOwnershipTest(ProviderTestBase):
+    """A call blocked by its statement must not consume the endpoint probe."""
+
+    endpoint = "https://discodata.example.com/sql"
+
+    def test_open_statement_keeps_the_endpoint_probe(self):
+        identity = _query_identity(SLOW_SQL, {})
+        breaker._endpoint_circuits[self.endpoint] = (
+            time.monotonic() - 1.0,
+            GatewayTimeout,
+            None,
+        )
+        breaker._query_circuits[breaker._query_key(self.endpoint, identity)] = (
+            time.monotonic() + 60.0,
+            GatewayTimeout,
+            None,
+        )
+
+        with patch(f"{MODULE}.requests.post", return_value=ROWS) as post:
+            with self.assertRaises(GatewayTimeout):
+                _ = self._provider(self.endpoint).provided_data
+            data = self._provider(self.endpoint, sql_query=OTHER_SQL).provided_data
+
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(data["results"], {"a": [1]})
+
+
+class ProbeReleaseTest(ProviderTestBase):
+    """A call that fails before Discodata releases its statement probe."""
+
+    endpoint = "https://discodata.example.com/sql"
+
+    def _open_statement(self):
+        identity = _query_identity(SLOW_SQL, {})
+        key = breaker._query_key(self.endpoint, identity)
+        breaker._query_circuits[key] = (
+            time.monotonic() - 1.0,
+            GatewayTimeout,
+            None,
+        )
+        return key
+
+    def test_connect_failure_releases_the_statement_probe(self):
+        key = self._open_statement()
+        down = patch(
+            f"{MODULE}.requests.post", side_effect=requests.ConnectTimeout("down")
+        )
+
+        with down, self.assertRaises(GatewayTimeout):
+            _ = self._provider(self.endpoint).provided_data
+
+        self.assertNotIn(key, breaker._query_circuits)
+        self.assertEqual(list(breaker._endpoint_circuits), [self.endpoint])
+
+    def test_unexpected_failure_releases_the_statement_probe(self):
+        key = self._open_statement()
+        broken = patch(f"{MODULE}.requests.post", side_effect=ValueError("boom"))
+
+        with broken, self.assertRaises(ValueError):
+            _ = self._provider(self.endpoint).provided_data
+
+        self.assertNotIn(key, breaker._query_circuits)
+
+
+class ProbeLogTest(ProviderTestBase):
+    """A probe that fails re-opens its circuit without a second opened log."""
+
+    endpoint = "https://discodata.example.com/sql"
+
+    def test_failed_probe_does_not_log_a_new_circuit(self):
+        identity = _query_identity(SLOW_SQL, {})
+        key = breaker._query_key(self.endpoint, identity)
+        now = time.monotonic()
+        breaker._query_circuits[key] = (
+            now - 1.0,
+            GatewayTimeout,
+            (object(), now + 60.0),
+        )
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        logger = logging.getLogger("eea.api.dataconnector.breaker")
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+
+        breaker.trip_query(self.endpoint, identity)
+
+        self.assertEqual(records, [])
+
+
+class QueryIdentityTest(unittest.TestCase):
+    """The breaker identity normalizes paging the way Discodata receives it."""
+
+    def test_paging_values_are_normalized(self):
+        self.assertEqual(
+            _query_identity("SELECT * FROM t", {"nrOfHits": 10}),
+            _query_identity("SELECT * FROM t", {"nrOfHits": "10"}),
+        )
+        self.assertEqual(
+            _query_identity("SELECT * FROM t", {}),
+            _query_identity("SELECT * FROM t", {"p": ""}),
+        )
 
 
 class BreakerKillSwitchTest(ProviderTestBase):

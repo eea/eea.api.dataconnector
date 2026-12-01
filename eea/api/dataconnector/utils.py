@@ -8,17 +8,29 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def parse_positive_float(value, default):
-    """Return value as a positive finite float, or default if it is not one."""
+def parse_float(value, default):
+    """Return value as a finite float, or default if it is not one."""
     if value is None:
         return default
     try:
         number = float(value)
     except (TypeError, ValueError):
         return default
-    if not math.isfinite(number) or number <= 0:
+    if not math.isfinite(number):
         return default
     return number
+
+
+def parse_positive_float(value, default):
+    """Return value as a positive finite float, or default if it is not one."""
+    number = parse_float(value, default)
+    return number if number > 0 else default
+
+
+def parse_non_negative_float(value, default):
+    """Return value as a finite float of at least zero, or default."""
+    number = parse_float(value, default)
+    return number if number >= 0 else default
 
 
 def timing(f):

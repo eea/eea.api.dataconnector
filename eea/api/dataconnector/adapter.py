@@ -1,11 +1,13 @@
 """behavior module"""
 
+import json
 import logging
 import os
 import time
 
 import requests
 from mo_sql_parsing import format as sql_format
+from urllib3.exceptions import ReadTimeoutError
 from zope.component import adapter
 from zope.interface import implementer
 from zope.interface import Interface
@@ -34,6 +36,44 @@ def _log_transport_failure(reason, started, endpoint, err):
     logger.error(
         "%s after %.3fs on %s: %s", reason, time.monotonic() - started, endpoint, err
     )
+
+
+def _paging(form, name):
+    """Return one paging value as it is sent upstream, or None."""
+    value = form.get(name)
+    return str(value) if value else None
+
+
+def _query_identity(sql_query, form):
+    """Return the breaker identity of one statement and its paging.
+
+    The filters stay out of the key: a virtual page builds a different WHERE
+    for every entity, so one circuit has to cover all of them. The paging is
+    part of the key because the page size decides how much is asked upstream.
+    """
+    return json.dumps([sql_query, _paging(form, "p"), _paging(form, "nrOfHits")])
+
+
+def _body_phase_error(err):
+    """Return the error class of a failure that happened after the headers.
+
+    ``requests`` re-raises a stalled body as ``ConnectionError`` and a
+    truncated one as ``ChunkedEncodingError``. Both failed while the answer of
+    one call was read, so they must not open the endpoint-wide circuit. Return
+    ``None`` when the exchange never started.
+    """
+    body_errors = (
+        requests.exceptions.ChunkedEncodingError,
+        requests.exceptions.ContentDecodingError,
+    )
+    if isinstance(err, body_errors):
+        return BadGateway
+    cause = err.args[0] if err.args else None
+    if isinstance(err, requests.ConnectionError) and isinstance(
+        cause, ReadTimeoutError
+    ):
+        return GatewayTimeout
+    return None
 
 
 def _get_discodata_timeouts():
@@ -98,27 +138,43 @@ class DataProviderForConnectors:
             data["nrOfHits"] = form.get("nrOfHits")
 
         endpoint = self.context.endpoint_url
-        breaker.check(endpoint, self.context.sql_query)
+        identity = _query_identity(self.context.sql_query, form)
         connect_timeout, read_timeout = _get_discodata_timeouts()
-        started = time.monotonic()
-        try:
-            req = requests.post(
-                endpoint,
-                data,
-                timeout=(connect_timeout, read_timeout),
-            )
-        except requests.ConnectTimeout as err:
-            _log_transport_failure("Discodata timeout", started, endpoint, err)
-            breaker.trip_endpoint(endpoint, GatewayTimeout)
-            raise GatewayTimeout(f"Discodata did not answer on {endpoint}") from err
-        except requests.Timeout as err:
-            _log_transport_failure("Discodata timeout", started, endpoint, err)
-            breaker.trip_query(endpoint, self.context.sql_query)
-            raise GatewayTimeout(f"Discodata did not answer on {endpoint}") from err
-        except requests.RequestException as err:
-            _log_transport_failure("Discodata request failed", started, endpoint, err)
-            breaker.trip_endpoint(endpoint)
-            raise BadGateway(f"Discodata request failed on {endpoint}") from err
+        with breaker.guard(endpoint, identity):
+            started = time.monotonic()
+            try:
+                req = requests.post(
+                    endpoint,
+                    data,
+                    timeout=(connect_timeout, read_timeout),
+                )
+            except requests.ConnectTimeout as err:
+                _log_transport_failure("Discodata timeout", started, endpoint, err)
+                breaker.trip_endpoint(endpoint, GatewayTimeout)
+                raise GatewayTimeout(f"Discodata did not answer on {endpoint}") from err
+            except requests.Timeout as err:
+                _log_transport_failure("Discodata timeout", started, endpoint, err)
+                breaker.record_endpoint(endpoint)
+                breaker.trip_query(endpoint, identity)
+                raise GatewayTimeout(f"Discodata did not answer on {endpoint}") from err
+            except requests.RequestException as err:
+                error = _body_phase_error(err)
+                if error is None:
+                    _log_transport_failure(
+                        "Discodata request failed", started, endpoint, err
+                    )
+                    breaker.trip_endpoint(endpoint)
+                    raise BadGateway(f"Discodata request failed on {endpoint}") from err
+                _log_transport_failure("Discodata body failed", started, endpoint, err)
+                breaker.record_endpoint(endpoint)
+                breaker.trip_query(endpoint, identity, error)
+                raise error(f"Discodata body failed on {endpoint}") from err
+
+            breaker.record_endpoint(endpoint)
+            if req.status_code >= 500:
+                breaker.trip_query(endpoint, identity, BadGateway)
+            else:
+                breaker.record_success(endpoint, identity)
 
         elapsed = time.monotonic() - started
         if not 200 <= req.status_code < 300:
@@ -129,8 +185,6 @@ class DataProviderForConnectors:
                 endpoint,
                 (req.text or "")[:300],
             )
-            if req.status_code >= 500:
-                breaker.trip_query(endpoint, self.context.sql_query, BadGateway)
             raise BadGateway(f"Discodata answered HTTP {req.status_code} on {endpoint}")
 
         try:
