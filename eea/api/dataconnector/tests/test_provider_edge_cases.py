@@ -172,10 +172,8 @@ class BodyPhaseFailureTest(ProviderTestBase):
     }
 
     def _fail_on_the_wire(self, mode):
-        with (
-            WireServer(mode) as server,
-            self.assertRaises(DiscodataProviderError) as caught,
-        ):
+        server_cm = WireServer(mode)
+        with server_cm as server, self.assertRaises(DiscodataProviderError) as caught:
             _ = self._provider(server.url).provided_data
         return server.url, caught.exception
 
@@ -250,10 +248,10 @@ class HalfOpenTest(ProviderTestBase):
     concurrency = 4
 
     def test_only_one_probe_after_the_cooldown(self):
-        with (
-            patch(f"{MODULE}.requests.post", side_effect=requests.ReadTimeout("slow")),
-            self.assertRaises(GatewayTimeout),
-        ):
+        slow = patch(
+            f"{MODULE}.requests.post", side_effect=requests.ReadTimeout("slow")
+        )
+        with slow, self.assertRaises(GatewayTimeout):
             _ = self._provider(self.endpoint).provided_data
         time.sleep(0.25)
 
@@ -303,13 +301,10 @@ class BreakerKillSwitchTest(ProviderTestBase):
     env: ClassVar[dict] = {"DISCODATA_CIRCUIT_COOLDOWN": "0"}
 
     def test_zero_cooldown_disables_the_breakers(self):
-        with (
-            patch(
-                f"{MODULE}.requests.post",
-                side_effect=requests.ConnectionError("down"),
-            ),
-            self.assertRaises(BadGateway),
-        ):
+        down = patch(
+            f"{MODULE}.requests.post", side_effect=requests.ConnectionError("down")
+        )
+        with down, self.assertRaises(BadGateway):
             _ = self._provider(self.endpoint).provided_data
 
         with patch(f"{MODULE}.requests.post", return_value=ROWS) as post:
