@@ -29,6 +29,7 @@ from eea.api.dataconnector.interfaces import (
 from eea.api.dataconnector.payload import (
     canonical_form,
     context_cache_revision as _context_cache_revision,
+    normalize_paging_for_key,
     provider_kind,
 )
 
@@ -171,8 +172,13 @@ class ConnectorData:
         }
 
     def _payload_hash(self):
+        payload = self._payload()
+        cache_identity = {
+            "data_query": payload["data_query"],
+            "form": normalize_paging_for_key(payload["form"]),
+        }
         return hashlib.md5(
-            json.dumps(self._payload(), sort_keys=True).encode()
+            json.dumps(cache_identity, sort_keys=True).encode()
         ).hexdigest()
 
     @ram.cache(_connector_data_cache_key)

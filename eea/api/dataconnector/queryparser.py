@@ -159,7 +159,7 @@ def computeDataQuery(context, request):
         context, request.form, body.get("form", {}), body.get("data_query")
     )
     form_data_query = getDataQuery(form)
-    return mergeLists(data_query, form_data_query)
+    return form, mergeLists(data_query, form_data_query)
 
 
 def getWhereStatement(row, op="eq"):

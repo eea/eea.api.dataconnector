@@ -11,6 +11,7 @@ from eea.api.dataconnector.interfaces import (
     IFileDataProvider,
 )
 from eea.api.dataconnector.io_csv import read_csv_headers
+from eea.api.dataconnector.utils import parse_positive_int
 
 FILTER_OPERATORS = (
     "gt",
@@ -172,19 +173,27 @@ def _effective_data_query(context, body_data_query, allowed_indexes=None):
     return rows or _stored_data_query(context)
 
 
-def _is_allowed_key(key, indexes):
-    """Return True when a form key is a control key or targets an allowed index."""
+def _is_allowed_entry(key, value, indexes):
+    """Return True when a form entry is valid paging or targets an allowed index."""
     if key in CONTROL_KEYS:
-        return True
+        return parse_positive_int(value) is not None
     index, _, _ = parse_filter_key(key)
     return index in indexes
 
 
-def _is_allowed_discodata_key(key, declared, has_db_version):
-    """Return True when a form key is allowed for a Discodata provider."""
+def _is_allowed_discodata_entry(key, value, declared, has_db_version):
+    """Return True when a form entry is allowed for a Discodata provider."""
     if key == "db_version":
         return has_db_version
-    return _is_allowed_key(key, declared)
+    return _is_allowed_entry(key, value, declared)
+
+
+def normalize_paging_for_key(form):
+    """Return form with ``p``/``nrOfHits`` normalised to int for cache hashing."""
+    return {
+        key: parse_positive_int(value) if key in CONTROL_KEYS else value
+        for key, value in form.items()
+    }
 
 
 def _canonical_discodata(context, merged, body_data_query):
@@ -194,7 +203,7 @@ def _canonical_discodata(context, merged, body_data_query):
     form = {
         key: value
         for key, value in merged.items()
-        if _is_allowed_discodata_key(key, declared, has_db_version)
+        if _is_allowed_discodata_entry(key, value, declared, has_db_version)
     }
     if has_db_version:
         form["db_version"] = merged.get("db_version") or "latest"
@@ -204,7 +213,9 @@ def _canonical_discodata(context, merged, body_data_query):
 def _canonical_file(context, merged, body_data_query):
     headers = _file_headers(context)
     form = {
-        key: value for key, value in merged.items() if _is_allowed_key(key, headers)
+        key: value
+        for key, value in merged.items()
+        if _is_allowed_entry(key, value, headers)
     }
     return form, _effective_data_query(context, body_data_query, headers)
 

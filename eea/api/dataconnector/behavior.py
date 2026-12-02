@@ -5,7 +5,6 @@ import logging
 
 from plone.app.dexterity.behaviors.metadata import DCFieldProperty, MetadataBase
 from plone.dexterity.interfaces import IDexterityContent
-from plone.restapi.deserializer import json_body
 from zope.component import adapter
 from zope.interface import implementer
 from zope.publisher.interfaces.browser import IBrowserRequest
@@ -13,6 +12,7 @@ from zope.publisher.interfaces.browser import IBrowserRequest
 from eea.api.dataconnector.io_csv import open_csv_reader
 from eea.api.dataconnector.queryfilter import filteredData
 from eea.api.dataconnector.queryparser import computeDataQuery
+from eea.api.dataconnector.utils import parse_positive_int
 
 
 from .interfaces import (
@@ -81,10 +81,6 @@ class DataProviderForFiles:
     def provided_data(self):
         """provided data"""
         file = self.context.file
-
-        page = json_body(self.request).get("form", {}).get("p", 0)
-        nrOfHits = json_body(self.request).get("form", {}).get("nrOfHits", 0)
-
         if not file:
             return {"results": {}, "metadata": {}}
 
@@ -92,10 +88,11 @@ class DataProviderForFiles:
         if not data:
             return {"results": {}, "metadata": {}}
 
-        if page >= 1 and nrOfHits >= 1:
-            data = data[(page - 1) * nrOfHits : page * nrOfHits]
-
-        data_query = computeDataQuery(self.context, self.request)
+        form, data_query = computeDataQuery(self.context, self.request)
+        page = parse_positive_int(form.get("p"))
+        nr_of_hits = parse_positive_int(form.get("nrOfHits"))
+        if page and nr_of_hits:
+            data = data[(page - 1) * nr_of_hits : page * nr_of_hits]
 
         return {
             "results": filteredData(data, data_query),

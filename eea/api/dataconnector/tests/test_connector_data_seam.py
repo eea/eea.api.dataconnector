@@ -891,6 +891,122 @@ class TestFileCsvAllowList(ConnectorDataSeamBase):
         self.assertEqual(resp["payload"]["form"], {})
 
 
+class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
+    """Verify merged pagination and positive-int normalization."""
+
+    def test_file_paginates_from_url_and_merged_form(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\nES,30\n")
+
+        url_paged = connector_data_response(
+            ctx, _get_request({"p": "2", "nrOfHits": "1"})
+        )
+        merged_paged = connector_data_response(
+            ctx,
+            _post_request(form={"p": "3"}, body={"form": {"nrOfHits": 1}}),
+        )
+
+        self.assertEqual(
+            url_paged["data"]["results"], {"country": ["FR"], "value": ["20"]}
+        )
+        self.assertEqual(url_paged["payload"]["form"], {"p": "2", "nrOfHits": "1"})
+        self.assertEqual(
+            merged_paged["data"]["results"], {"country": ["ES"], "value": ["30"]}
+        )
+        self.assertEqual(merged_paged["payload"]["form"], {"p": "3", "nrOfHits": 1})
+
+    def test_file_string_and_int_paging_share_cache_entry(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\nES,30\n")
+
+        first = connector_data_response(ctx, _get_request({"p": "2", "nrOfHits": "1"}))
+        ctx.file.data = b"country,value\nDE,10\nFR,999\nES,30\n"
+        second = connector_data_response(
+            ctx, _post_request(body={"form": {"p": 2, "nrOfHits": 1}})
+        )
+
+        self.assertEqual(first["data"]["results"], {"country": ["FR"], "value": ["20"]})
+        self.assertEqual(second["data"], first["data"])
+        self.assertEqual(second["payload"]["form"], {"p": 2, "nrOfHits": 1})
+
+    def test_file_invalid_paging_is_ignored_without_error_and_shares_bare_cache(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\n")
+
+        bare = connector_data_response(ctx, _get_request())
+        ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        invalid_requests = [
+            _get_request({"p": "abc"}),
+            _get_request({"p": "0"}),
+            _get_request({"p": "-1"}),
+            _post_request(body={"form": {"p": "abc", "nrOfHits": 0}}),
+            _post_request(body={"form": {"p": 0}}),
+            _post_request(body={"form": {"p": -1}}),
+        ]
+
+        for req in invalid_requests:
+            resp = connector_data_response(ctx, req)
+            self.assertEqual(resp["data"], bare["data"])
+            self.assertEqual(resp["payload"]["form"], {})
+
+    def test_discodata_string_and_int_paging_share_cache_entry(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            get_resp = connector_data_response(
+                ctx, _get_request({"country": "DE", "p": "10", "nrOfHits": "25"})
+            )
+            post_resp = connector_data_response(
+                ctx,
+                _post_request(
+                    body={"form": {"country": "DE", "p": 10, "nrOfHits": 25}}
+                ),
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.calls[0][1]["p"], "10")
+        self.assertEqual(fake.calls[0][1]["nrOfHits"], "25")
+        self.assertEqual(get_resp["data"], post_resp["data"])
+        self.assertEqual(
+            get_resp["payload"]["form"],
+            {"country": "DE", "p": "10", "nrOfHits": "25"},
+        )
+        self.assertEqual(
+            post_resp["payload"]["form"],
+            {"country": "DE", "p": 10, "nrOfHits": 25},
+        )
+
+    def test_discodata_invalid_paging_is_ignored_and_shares_bare_cache(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            bare = connector_data_response(ctx, _get_request({"country": "DE"}))
+            for req in (
+                _get_request({"country": "DE", "p": "abc"}),
+                _get_request({"country": "DE", "p": "0"}),
+                _get_request({"country": "DE", "p": "-1"}),
+                _post_request(body={"form": {"country": "DE", "p": 0, "nrOfHits": -5}}),
+            ):
+                resp = connector_data_response(ctx, req)
+                self.assertEqual(resp["data"], bare["data"])
+                self.assertEqual(resp["payload"]["form"], {"country": "DE"})
+
+        self.assertEqual(len(fake.calls), 1)
+
+        first_invalid_ctx = _discodata_provider(
+            path="/site/invalid-paging-first", parameters=["country"]
+        )
+        first_fake = FakeDiscodata(rows=[{"country": "DE"}])
+        with patch(ADAPTER_POST, side_effect=first_fake):
+            connector_data_response(
+                first_invalid_ctx,
+                _get_request({"country": "DE", "p": "abc", "nrOfHits": "0"}),
+            )
+
+        self.assertEqual(len(first_fake.calls), 1)
+        self.assertNotIn("p", first_fake.calls[0][1])
+        self.assertNotIn("nrOfHits", first_fake.calls[0][1])
+
+
 def test_suite():
     """Test suite."""
     return unittest.defaultTestLoader.loadTestsFromName(__name__)
