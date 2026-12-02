@@ -771,6 +771,36 @@ class TestDiscodataAllowList(ConnectorDataSeamBase):
         self.assertEqual(second["data"], first["data"])
         self.assertNotIn("utm_campaign", second["payload"]["form"])
 
+    def test_non_string_db_version_is_dropped_and_defaults_to_latest(self):
+        ctx = _discodata_provider(
+            path="/site/db-ver-list",
+            sql_query="SELECT * FROM db.DB_VERSION.tbl",
+            parameters=["country"],
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake), self.assertLogs(
+            "eea.api.dataconnector.payload", level="DEBUG"
+        ) as logs:
+            repeated = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": ["a", "b"]})
+            )
+            bare = connector_data_response(ctx, _get_request({"country": "DE"}))
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("db.latest.tbl", fake.calls[0][1]["query"])
+        self.assertEqual(repeated["data"]["results"], {"country": ["DE"]})
+        self.assertEqual(bare["data"], repeated["data"])
+        self.assertEqual(
+            repeated["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
+        warns = [r for r in logs.records if r.levelno >= logging.WARNING]
+        debugs = "\n".join(
+            r.getMessage() for r in logs.records if r.levelno == logging.DEBUG
+        )
+        self.assertEqual(warns, [])
+        self.assertIn("db_version", debugs)
+
 
 class TestFileCsvAllowList(ConnectorDataSeamBase):
     """Verify File/CSV request allow list derived from CSV header columns."""

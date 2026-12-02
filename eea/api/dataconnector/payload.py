@@ -241,7 +241,7 @@ def _is_allowed_entry(key, value, indexes):
 def _is_allowed_discodata_entry(key, value, declared, has_db_version):
     """Return True when a form entry is allowed for a Discodata provider."""
     if key == "db_version":
-        return has_db_version
+        return has_db_version and isinstance(value, str)
     return _is_allowed_entry(key, value, declared)
 
 
@@ -291,7 +291,7 @@ def _canonical_discodata(context, merged, body_data_query):
         ),
     )
     if has_db_version:
-        form["db_version"] = merged.get("db_version") or "latest"
+        form["db_version"] = form.get("db_version") or "latest"
     data_query, dropped_rows = _partition_data_query(context, body_data_query, declared)
     return form, data_query, frozenset(dropped_form | dropped_rows)
 
