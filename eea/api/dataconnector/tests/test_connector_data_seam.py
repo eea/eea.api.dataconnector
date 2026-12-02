@@ -457,6 +457,102 @@ class TestConnectorDataSeamBaseline(ConnectorDataSeamBase):
         self.assertEqual(paged["data"]["results"], {"country": ["FR"], "value": ["20"]})
 
 
+class TestFilterKeyParsing(ConnectorDataSeamBase):
+    """Verify anchored name[op]:type key parsing at the @connector-data seam."""
+
+    def test_price_float_required_parameter_filters_instead_of_returning_empty(self):
+        ctx = _discodata_provider(
+            parameters=["price"],
+            required_parameters=["price"],
+        )
+        fake = FakeDiscodata(rows=[{"price": 3.5}, {"price": 9.0}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(
+                ctx, _post_request(body={"form": {"price:float": "3.5"}})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("price = 3.5", fake.calls[0][1]["query"])
+        self.assertEqual(resp["data"]["results"], {"price": [3.5]})
+        self.assertEqual(resp["payload"]["form"]["price:float"], "3.5")
+
+    def test_price_float_optional_parameter_and_operator_filter_sql(self):
+        ctx = _discodata_provider(parameters=["price"])
+        fake = FakeDiscodata(rows=[{"price": 1.0}, {"price": 3.5}, {"price": 9.0}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            eq_resp = connector_data_response(
+                ctx, _post_request(body={"form": {"price:float": "3.5"}})
+            )
+            gte_resp = connector_data_response(
+                ctx, _post_request(body={"form": {"price[gte]:float": "3.5"}})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("price = 3.5", fake.calls[0][1]["query"])
+        self.assertIn("price >= 3.5", fake.calls[1][1]["query"])
+        self.assertEqual(eq_resp["data"]["results"], {"price": [3.5]})
+        self.assertEqual(gte_resp["data"]["results"], {"price": [3.5, 9.0]})
+        self.assertEqual(eq_resp["payload"]["form"]["price:float"], "3.5")
+        self.assertEqual(gte_resp["payload"]["form"]["price[gte]:float"], "3.5")
+
+    def test_reversed_suffix_order_matches_standard_order(self):
+        ctx = _discodata_provider(parameters=["price"])
+        fake = FakeDiscodata(rows=[{"price": 1.0}, {"price": 3.5}, {"price": 9.0}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            standard = connector_data_response(
+                ctx, _post_request(body={"form": {"price[gte]:float": "3.5"}})
+            )
+            reversed_order = connector_data_response(
+                ctx, _post_request(body={"form": {"price:float[gte]": "3.5"}})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(fake.calls[0][1]["query"], fake.calls[1][1]["query"])
+        self.assertIn("price >= 3.5", fake.calls[1][1]["query"])
+        self.assertEqual(standard["data"]["results"], {"price": [3.5, 9.0]})
+        self.assertEqual(reversed_order["data"]["results"], {"price": [3.5, 9.0]})
+
+    def test_string_parameter_containing_float_is_not_mangled(self):
+        ctx = _discodata_provider(
+            path="/site/str-float-provider", parameters=["floating_rate"]
+        )
+        fake = FakeDiscodata(rows=[{"floating_rate": "1.5"}, {"floating_rate": "2.5"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(ctx, _get_request({"floating_rate": "1.5"}))
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("floating_rate = '1.5'", fake.calls[0][1]["query"])
+        self.assertEqual(resp["data"]["results"], {"floating_rate": ["1.5"]})
+        self.assertEqual(resp["payload"]["form"]["floating_rate"], "1.5")
+
+    def test_numeric_parameter_containing_float_filters_with_operator(self):
+        ctx = _discodata_provider(
+            path="/site/num-float-provider", parameters=["floating_rate"]
+        )
+        fake = FakeDiscodata(
+            rows=[
+                {"floating_rate": 0.5},
+                {"floating_rate": 1.5},
+                {"floating_rate": 2.5},
+            ]
+        )
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(
+                ctx,
+                _post_request(body={"form": {"floating_rate[gte]:float": "1.5"}}),
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("floating_rate >= 1.5", fake.calls[0][1]["query"])
+        self.assertEqual(resp["data"]["results"], {"floating_rate": [1.5, 2.5]})
+        self.assertEqual(resp["payload"]["form"]["floating_rate[gte]:float"], "1.5")
+
+
 def test_suite():
     """Test suite."""
     return unittest.defaultTestLoader.loadTestsFromName(__name__)

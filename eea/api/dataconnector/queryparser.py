@@ -8,7 +8,7 @@ from plone.restapi.deserializer import json_body
 from zope.component import getUtility
 from zope.dottedname.resolve import resolve
 
-from eea.api.dataconnector.payload import canonical_form
+from eea.api.dataconnector.payload import canonical_form, parse_filter_key
 
 Row = namedtuple("Row", ["index", "values", "table", "collate"])
 
@@ -151,23 +151,14 @@ def getDataQuery(form):
     data = []
     for expression in form:
         value = form.get(expression)
-        op = re.search(r"\b(gt|gte|lt|lte|eq|ne|in|nin|like|not_like)\b", expression)
-        dataType = re.search(r"\b(int|float)\b", expression)
-        index = re.sub(
-            r"(\[(gt|gte|lt|lte|eq|ne|in|nin|like|not_like)\])|(\:int|float)",
-            "",
-            expression,
-        )
-        if op:
-            op = op.group()
-        elif isinstance(value, list):
-            op = "contains"
-        else:
-            op = "equal"
-
-        v = convertValue(value, dataType.group()) if dataType else value
+        index, op, data_type = parse_filter_key(expression)
+        op = op or ("contains" if isinstance(value, list) else "equal")
         data.append(
-            {"i": index, "o": "eea.api.dataconnector.queryparser._" + op, "v": v}
+            {
+                "i": index,
+                "o": "eea.api.dataconnector.queryparser._" + op,
+                "v": convertValue(value, data_type),
+            }
         )
     return data
 
