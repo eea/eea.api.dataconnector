@@ -1390,6 +1390,47 @@ class TestDroppedNameLogging(ConnectorDataSeamBase):
         self.assertIn("cachebust", file_debugs)
 
 
+class TestDirectProviderStoredDataQuery(ConnectorDataSeamBase):
+    """Pin behaviour change 7: direct provider views apply stored data_query."""
+
+    STORED_DE_FILTER = (
+        {
+            "i": "country",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "DE",
+        },
+    )
+
+    def test_discodata_direct_provider_applies_stored_data_query(self):
+        ctx = _discodata_provider(
+            parameters=["t*country"],
+            data_query=list(self.STORED_DE_FILTER),
+        )
+        fake = FakeDiscodata(
+            rows=[
+                {"country": "DE", "value": 10},
+                {"country": "FR", "value": 20},
+            ]
+        )
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            data = DataProviderForConnectors(ctx, _get_request()).provided_data
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("t.country = 'DE'", fake.calls[0][1]["query"])
+        self.assertEqual(data["results"], {"country": ["DE"], "value": [10]})
+
+    def test_file_direct_provider_applies_stored_data_query(self):
+        ctx = _file_provider(
+            b"country,value\nDE,10\nFR,20\n",
+            data_query=list(self.STORED_DE_FILTER),
+        )
+
+        data = DataProviderForFiles(ctx, _get_request()).provided_data
+
+        self.assertEqual(data["results"], {"country": ["DE"], "value": ["10"]})
+
+
 def test_suite():
     """Test suite."""
     return unittest.defaultTestLoader.loadTestsFromName(__name__)
