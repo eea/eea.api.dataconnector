@@ -27,9 +27,9 @@ from eea.api.dataconnector.interfaces import (
     IElasticDataProvider,
 )
 from eea.api.dataconnector.payload import (
+    cache_identity,
     canonical_form,
     context_cache_revision as _context_cache_revision,
-    normalize_paging_for_key,
     provider_kind,
 )
 
@@ -171,15 +171,9 @@ class ConnectorData:
             "form": form,
         }
 
-    def _payload_hash(self):
-        payload = self._payload()
-        cache_identity = {
-            "data_query": payload["data_query"],
-            "form": normalize_paging_for_key(payload["form"]),
-        }
-        return hashlib.md5(
-            json.dumps(cache_identity, sort_keys=True).encode()
-        ).hexdigest()
+    def _payload_hash(self, payload=None):
+        identity = cache_identity(self._payload() if payload is None else payload)
+        return hashlib.md5(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     @ram.cache(_connector_data_cache_key)
     def _expand_connector_data(
@@ -225,7 +219,7 @@ class ConnectorData:
             return result
 
         context_path = "/".join(self.context.getPhysicalPath())
-        payload_hash = self._payload_hash()
+        payload_hash = self._payload_hash(payload)
         context_revision = _context_cache_revision(self.context)
         result["connector-data"]["data"] = self._expand_connector_data(
             context_path,

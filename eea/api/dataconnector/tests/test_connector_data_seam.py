@@ -1007,6 +1007,198 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
         self.assertNotIn("nrOfHits", first_fake.calls[0][1])
 
 
+class TestCacheIdentitySeparation(ConnectorDataSeamBase):
+    """Verify normalised cache identity stays separate from verbatim echoed payload."""
+
+    def test_get_and_post_with_same_allowed_content_share_cache_entry(self):
+        ctx = _discodata_provider(parameters=["country", "year"])
+        fake = FakeDiscodata(rows=[{"country": "DE", "year": "2024"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            get_resp = connector_data_response(
+                ctx, _get_request({"country": "DE", "year": "2024"})
+            )
+            post_resp = connector_data_response(
+                ctx, _post_request(body={"form": {"year": "2024", "country": "DE"}})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(get_resp["data"], post_resp["data"])
+        self.assertEqual(
+            post_resp["payload"]["form"], {"year": "2024", "country": "DE"}
+        )
+
+        file_ctx = _file_provider(b"country,value\nDE,10\nFR,20\n")
+        file_get = connector_data_response(file_ctx, _get_request({"country": "DE"}))
+        file_ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        file_post = connector_data_response(
+            file_ctx, _post_request(body={"form": {"country": "DE"}})
+        )
+
+        self.assertEqual(
+            file_get["data"]["results"], {"country": ["DE"], "value": ["10"]}
+        )
+        self.assertEqual(file_post["data"], file_get["data"])
+
+    def test_in_list_in_two_orders_shares_cache_and_keeps_sql_and_echo_verbatim(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}, {"country": "FR"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            post_first = connector_data_response(
+                ctx, _post_request(body={"form": {"country[in]": ["FR", "DE"]}})
+            )
+            post_second = connector_data_response(
+                ctx, _post_request(body={"form": {"country[in]": ["DE", "FR"]}})
+            )
+            get_first = connector_data_response(
+                ctx, _get_request({"country[in]": "FR,DE"})
+            )
+            get_second = connector_data_response(
+                ctx, _get_request({"country[in]": "DE,FR"})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("country IN ('FR', 'DE')", fake.calls[0][1]["query"])
+        self.assertEqual(post_first["payload"]["form"], {"country[in]": ["FR", "DE"]})
+        self.assertEqual(post_second["payload"]["form"], {"country[in]": ["DE", "FR"]})
+        self.assertEqual(get_first["payload"]["form"], {"country[in]": "FR,DE"})
+        self.assertEqual(get_second["payload"]["form"], {"country[in]": "DE,FR"})
+        self.assertEqual(post_second["data"], post_first["data"])
+        self.assertEqual(get_second["data"], post_first["data"])
+
+    def test_data_query_row_order_normalised_while_row_values_keep_order(self):
+        ctx = _discodata_provider(parameters=["country", "year"])
+        fake = FakeDiscodata(rows=[{"country": "DE", "year": "2024"}])
+        row_a = {
+            "i": "country",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "DE",
+        }
+        row_b = {
+            "i": "year",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "2024",
+        }
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            first = connector_data_response(
+                ctx, _post_request(body={"data_query": [row_b, row_a]})
+            )
+            second = connector_data_response(
+                ctx, _post_request(body={"data_query": [row_a, row_b]})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(first["payload"]["data_query"], [row_b, row_a])
+        self.assertEqual(second["payload"]["data_query"], [row_a, row_b])
+        self.assertEqual(second["data"], first["data"])
+
+        list_ctx = _discodata_provider(path="/site/dq-list", parameters=["country"])
+        list_fake = FakeDiscodata(rows=[{"country": "DE"}, {"country": "FR"}])
+        with patch(ADAPTER_POST, side_effect=list_fake):
+            list_first = connector_data_response(
+                list_ctx,
+                _post_request(
+                    body={
+                        "data_query": [
+                            {
+                                "i": "country",
+                                "o": "eea.api.dataconnector.queryparser._contains",
+                                "v": ["FR", "DE"],
+                            }
+                        ]
+                    }
+                ),
+            )
+            list_second = connector_data_response(
+                list_ctx,
+                _post_request(
+                    body={
+                        "data_query": [
+                            {
+                                "i": "country",
+                                "o": "eea.api.dataconnector.queryparser._contains",
+                                "v": ["DE", "FR"],
+                            }
+                        ]
+                    }
+                ),
+            )
+
+        self.assertEqual(len(list_fake.calls), 2)
+        self.assertEqual(list_first["payload"]["data_query"][0]["v"], ["FR", "DE"])
+        self.assertEqual(list_second["payload"]["data_query"][0]["v"], ["DE", "FR"])
+
+    def test_non_set_operator_list_keeps_order_in_cache_key(self):
+        ctx = _discodata_provider(path="/site/non-set-list", parameters=["year"])
+        fake = FakeDiscodata(rows=[])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            first = connector_data_response(
+                ctx, _post_request(body={"form": {"year[gte]": [2020, 2024]}})
+            )
+            second = connector_data_response(
+                ctx, _post_request(body={"form": {"year[gte]": [2024, 2020]}})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(first["payload"]["form"], {"year[gte]": [2020, 2024]})
+        self.assertEqual(second["payload"]["form"], {"year[gte]": [2024, 2020]})
+
+    def test_mixed_type_list_values_sort_by_json_repr_without_error(self):
+        ctx = _discodata_provider(parameters=["code"])
+        fake = FakeDiscodata(rows=[{"code": "b"}, {"code": 1}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            first = connector_data_response(
+                ctx, _post_request(body={"form": {"code": ["b", 1]}})
+            )
+            second = connector_data_response(
+                ctx, _post_request(body={"form": {"code": [1, "b"]}})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(first["payload"]["form"], {"code": ["b", 1]})
+        self.assertEqual(second["payload"]["form"], {"code": [1, "b"]})
+        self.assertEqual(second["data"], first["data"])
+
+    def test_whitespace_empty_and_filter_types_are_not_normalised(self):
+        ws_ctx = _discodata_provider(path="/site/ws", parameters=["country"])
+        ws_fake = FakeDiscodata(rows=[{"country": "DE"}])
+        with patch(ADAPTER_POST, side_effect=ws_fake):
+            connector_data_response(ws_ctx, _get_request({"country": "DE"}))
+            connector_data_response(ws_ctx, _get_request({"country": " DE "}))
+
+        self.assertEqual(len(ws_fake.calls), 2)
+        self.assertIn("country = 'DE'", ws_fake.calls[0][1]["query"])
+        self.assertIn("country = ' DE '", ws_fake.calls[1][1]["query"])
+
+        empty_ctx = _discodata_provider(path="/site/empty-val", parameters=["country"])
+        empty_fake = FakeDiscodata(rows=[{"country": "DE"}])
+        with patch(ADAPTER_POST, side_effect=empty_fake):
+            connector_data_response(empty_ctx, _get_request())
+            connector_data_response(empty_ctx, _get_request({"country": ""}))
+
+        self.assertEqual(len(empty_fake.calls), 2)
+        self.assertNotIn("WHERE", empty_fake.calls[0][1]["query"])
+        self.assertIn("country = ''", empty_fake.calls[1][1]["query"])
+
+        type_ctx = _discodata_provider(path="/site/val-type", parameters=["year"])
+        type_fake = FakeDiscodata(rows=[{"year": "2024"}, {"year": 2024}])
+        with patch(ADAPTER_POST, side_effect=type_fake):
+            connector_data_response(
+                type_ctx, _post_request(body={"form": {"year": "2024"}})
+            )
+            connector_data_response(
+                type_ctx, _post_request(body={"form": {"year": 2024}})
+            )
+
+        self.assertEqual(len(type_fake.calls), 2)
+        self.assertIn("year = '2024'", type_fake.calls[0][1]["query"])
+        self.assertIn("year = 2024", type_fake.calls[1][1]["query"])
+
+
 def test_suite():
     """Test suite."""
     return unittest.defaultTestLoader.loadTestsFromName(__name__)

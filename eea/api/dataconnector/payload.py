@@ -1,5 +1,6 @@
 """Canonical connector request payload helpers."""
 
+import json
 import re
 from collections import OrderedDict
 from threading import Lock
@@ -27,6 +28,7 @@ FILTER_OPERATORS = (
 )
 FILTER_TYPES = ("int", "float")
 CONTROL_KEYS = frozenset(("p", "nrOfHits"))
+SET_OPERATORS = frozenset((None, "in", "nin"))
 
 _ZODB_INITIAL_SERIAL = b"\x00" * 8
 _FILE_HEADER_CACHE_MAX = 512
@@ -188,11 +190,38 @@ def _is_allowed_discodata_entry(key, value, declared, has_db_version):
     return _is_allowed_entry(key, value, declared)
 
 
-def normalize_paging_for_key(form):
-    """Return form with ``p``/``nrOfHits`` normalised to int for cache hashing."""
+def _json_sort_key(value):
+    return json.dumps(value, sort_keys=True)
+
+
+def _sort_list(values):
+    return sorted(values, key=_json_sort_key)
+
+
+def _is_set_filter(op):
+    return op in SET_OPERATORS
+
+
+def _normalize_form_value(key, value):
+    if key in CONTROL_KEYS:
+        return parse_positive_int(value)
+    _, op, _ = parse_filter_key(key)
+    if not _is_set_filter(op):
+        return value
+    if isinstance(value, list):
+        return _sort_list(value)
+    if op in ("in", "nin") and isinstance(value, str):
+        return _sort_list(value.split(","))
+    return value
+
+
+def cache_identity(payload):
+    """Return the normalised cache identity for a canonical payload."""
+    form = payload.get("form") or {}
+    data_query = payload.get("data_query") or []
     return {
-        key: parse_positive_int(value) if key in CONTROL_KEYS else value
-        for key, value in form.items()
+        "data_query": sorted(data_query, key=_json_sort_key),
+        "form": {key: _normalize_form_value(key, form[key]) for key in sorted(form)},
     }
 
 
