@@ -1,8 +1,10 @@
 """CSV reader/writer that handles NULL values."""
 
 import csv
+from io import StringIO
 
 NULL = "NULL"
+CSV_ENCODINGS = ("utf-8-sig", "cp1252", "iso-8859-1", "latin1")
 
 
 class CsvWriter:
@@ -46,3 +48,38 @@ class CsvReader:
         rows = iter(self.csv_reader)
         for row in rows:
             yield [item if item != NULL else None for item in row]
+
+
+def decode_csv_bytes(data):
+    """Decode raw CSV bytes using the supported encoding fallback order."""
+    if not data:
+        return None
+    for encoding in CSV_ENCODINGS:
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def open_csv_reader(file_obj):
+    """Return a CsvReader over ``file_obj``, or None when missing or undecodable."""
+    data = getattr(file_obj, "data", None)
+    text = decode_csv_bytes(data)
+    if text is None:
+        return None
+    return CsvReader(StringIO(text))
+
+
+def read_csv_headers(file_obj):
+    """Return the non-empty header column names for a CSV file object."""
+    reader = open_csv_reader(file_obj)
+    if reader is None:
+        return ()
+    try:
+        header_row = next(iter(reader), None)
+    except csv.Error:
+        return ()
+    if not header_row:
+        return ()
+    return tuple(col for col in header_row if col)

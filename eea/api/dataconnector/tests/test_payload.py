@@ -18,9 +18,13 @@ def _discodata_context(parameters=None, sql_query="SELECT * FROM tbl"):
 class TestCanonicalForm(unittest.TestCase):
     """Tests for canonical_form."""
 
-    def test_excludes_only_rest_expansion_parameters_for_legacy_context(self):
+    def test_excludes_rest_expansion_parameters(self):
+        ctx = _discodata_context(
+            parameters=["facilityLocalId", "expander"],
+            sql_query="SELECT * FROM db.DB_VERSION.tbl",
+        )
         form, data_query = canonical_form(
-            None,
+            ctx,
             {
                 "expand": "",
                 "expand.navigation.depth": "3",

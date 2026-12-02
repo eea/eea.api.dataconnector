@@ -2,7 +2,6 @@
 
 import csv
 import logging
-from io import StringIO
 
 from plone.app.dexterity.behaviors.metadata import DCFieldProperty, MetadataBase
 from plone.dexterity.interfaces import IDexterityContent
@@ -11,9 +10,9 @@ from zope.component import adapter
 from zope.interface import implementer
 from zope.publisher.interfaces.browser import IBrowserRequest
 
-from eea.api.dataconnector.queryparser import computeDataQuery
+from eea.api.dataconnector.io_csv import open_csv_reader
 from eea.api.dataconnector.queryfilter import filteredData
-from eea.api.dataconnector.io_csv import CsvReader
+from eea.api.dataconnector.queryparser import computeDataQuery
 
 
 from .interfaces import (
@@ -47,6 +46,14 @@ class DataConnector(MetadataBase):
     readme = DCFieldProperty(IDataConnector["readme"])
 
 
+def _row_to_dict(headers, row):
+    """Map one CSV data row to a dict keyed by header column names."""
+    return {
+        (headers[idx] if idx < len(headers) else f"column_{idx + 1}"): cell
+        for idx, cell in enumerate(row)
+    }
+
+
 @implementer(IDataProvider)
 @adapter(IFileDataProvider, IBrowserRequest)
 class DataProviderForFiles:
@@ -58,40 +65,15 @@ class DataProviderForFiles:
 
     def fileToJson(self, file):
         """Convert binary file data to JSON"""
-        if not file:
+        reader = open_csv_reader(file)
+        if reader is None:
             return None
-        data = file.data
-        if not data:
-            return None
-
-        buff = None
-        encodings = ["latin1", "iso-8859-1", "cp1252", "utf-8-sig"]
-        for encoding in encodings:
-            try:
-                buff = StringIO(data.decode(encoding))
-            except UnicodeDecodeError:
-                continue
-
-        if not buff:
-            return None
-
         try:
-            data = []
-            headers = []
-            i = -1
-            for row in CsvReader(buff):
-                i += 1
-                j = -1
-                for cell in row:
-                    if i == 0:
-                        headers.append(cell)
-                        continue
-                    j += 1
-                    if i > len(data):
-                        data.append({})
-                    key = headers[j] if j < len(headers) else f"column_{j + 1}"
-                    data[i - 1][key] = cell
-            return data
+            rows = iter(reader)
+            headers = next(rows, None)
+            if headers is None:
+                return []
+            return [_row_to_dict(headers, row) for row in rows]
         except csv.Error:
             return None
 

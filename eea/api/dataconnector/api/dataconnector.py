@@ -26,7 +26,11 @@ from eea.api.dataconnector.interfaces import (
     IDataProvider,
     IElasticDataProvider,
 )
-from eea.api.dataconnector.payload import canonical_form, provider_kind
+from eea.api.dataconnector.payload import (
+    canonical_form,
+    context_cache_revision as _context_cache_revision,
+    provider_kind,
+)
 
 # Set the default logging level to ERROR
 log_level = os.environ.get("LOG_LEVEL", "ERROR")
@@ -51,7 +55,6 @@ handler.setFormatter(formatter)
 logger.addHandler(handler)
 
 _MISSING = object()
-_ZODB_INITIAL_SERIAL = b"\x00" * 8
 
 
 def _connector_data_cache_key(
@@ -62,26 +65,6 @@ def _connector_data_cache_key(
     context_revision,
 ):
     return (context_path, payload_hash, context_revision)
-
-
-def _context_cache_revision(context):
-    """Return a stable revision that changes when provider content is edited."""
-    context = aq_base(context)
-    serial = getattr(context, "_p_serial", None)
-    if serial == _ZODB_INITIAL_SERIAL:
-        serial = None
-    if serial:
-        try:
-            serial = serial.hex()
-        except AttributeError:
-            serial = str(serial)
-
-    modified = getattr(context, "modified", None)
-    if callable(modified):
-        modified = modified()
-    modified = "" if modified is None else str(modified)
-
-    return ":".join(value for value in (serial, modified) if value)
 
 
 def _normalize_provider_data(data):

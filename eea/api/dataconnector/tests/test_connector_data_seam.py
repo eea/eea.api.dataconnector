@@ -30,6 +30,7 @@ from eea.api.dataconnector.interfaces import (
     IDataProvider,
     IFileDataProvider,
 )
+from eea.api.dataconnector.payload import reset_file_header_cache
 
 ENDPOINT = "https://discodata.eea.europa.eu/sql"
 ADAPTER_POST = "eea.api.dataconnector.adapter.requests.post"
@@ -165,6 +166,8 @@ class ConnectorDataSeamBase(unittest.TestCase):
         self.addCleanup(componentTearDown)
         breaker.reset()
         self.addCleanup(breaker.reset)
+        reset_file_header_cache()
+        self.addCleanup(reset_file_header_cache)
 
         registry = RegistryStub(
             {
@@ -764,6 +767,128 @@ class TestDiscodataAllowList(ConnectorDataSeamBase):
         self.assertEqual(len(fake.calls), 1)
         self.assertEqual(second["data"], first["data"])
         self.assertNotIn("utm_campaign", second["payload"]["form"])
+
+
+class TestFileCsvAllowList(ConnectorDataSeamBase):
+    """Verify File/CSV request allow list derived from CSV header columns."""
+
+    def test_file_junk_db_version_and_extra_conditions_dropped_and_share_cache(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\n")
+
+        first = connector_data_response(ctx, _get_request({"country": "DE"}))
+        # Mutate blob without changing revision to observe cache reuse externally.
+        ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        second = connector_data_response(
+            ctx,
+            _get_request(
+                {
+                    "country": "DE",
+                    "cachebust": "1",
+                    "utm_source": "x",
+                    "db_version": "v2",
+                    "extra_conditions": "bad",
+                }
+            ),
+        )
+
+        self.assertEqual(first["data"]["results"], {"country": ["DE"], "value": ["10"]})
+        self.assertEqual(second["data"], first["data"])
+        self.assertEqual(second["payload"]["form"], {"country": "DE"})
+
+    def test_file_undeclared_body_data_query_row_dropped_from_echo_and_key(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\n")
+        junk_row = {
+            "i": "junk",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "1",
+        }
+        country_row = {
+            "i": "country",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "DE",
+        }
+
+        bare = connector_data_response(ctx, _get_request())
+        ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        junk_only = connector_data_response(
+            ctx, _post_request(body={"data_query": [junk_row]})
+        )
+
+        self.assertEqual(
+            bare["data"]["results"], {"country": ["DE", "FR"], "value": ["10", "20"]}
+        )
+        self.assertEqual(junk_only["data"], bare["data"])
+        self.assertEqual(junk_only["payload"]["data_query"], [])
+
+        mixed_ctx = _file_provider(
+            b"country,value\nDE,10\nFR,20\n", path="/site/file-mixed"
+        )
+        mixed = connector_data_response(
+            mixed_ctx, _post_request(body={"data_query": [country_row, junk_row]})
+        )
+
+        self.assertEqual(mixed["data"]["results"], {"country": ["DE"], "value": ["10"]})
+        self.assertEqual(mixed["payload"]["data_query"], [country_row])
+
+    def test_file_semicolon_delimiter_headers_recognised_and_filter(self):
+        ctx = _file_provider(b"country;value\nDE;10\nFR;20\n", path="/site/file-semi")
+
+        de_resp = connector_data_response(
+            ctx, _get_request({"country": "DE", "cachebust": "1"})
+        )
+        fr_resp = connector_data_response(ctx, _get_request({"country": "FR"}))
+
+        self.assertEqual(
+            de_resp["data"]["results"], {"country": ["DE"], "value": ["10"]}
+        )
+        self.assertEqual(de_resp["payload"]["form"], {"country": "DE"})
+        self.assertEqual(
+            fr_resp["data"]["results"], {"country": ["FR"], "value": ["20"]}
+        )
+        self.assertEqual(fr_resp["payload"]["form"], {"country": "FR"})
+
+    def test_file_utf8_bom_header_recognised_and_filters(self):
+        ctx = _file_provider(
+            b"\xef\xbb\xbfcountry;value\nDE;10\nFR;20\n", path="/site/file-bom"
+        )
+
+        resp = connector_data_response(
+            ctx, _get_request({"country": "DE", "utm_campaign": "test"})
+        )
+
+        self.assertEqual(resp["data"]["results"], {"country": ["DE"], "value": ["10"]})
+        self.assertEqual(resp["payload"]["form"], {"country": "DE"})
+
+    def test_file_header_cache_refreshes_when_content_revision_changes(self):
+        ctx = _file_provider(
+            b"country,value\nDE,10\nFR,20\n",
+            path="/site/file-rev",
+            modified="2026-12-01T00:00:00Z",
+        )
+
+        first = connector_data_response(ctx, _get_request({"country": "DE"}))
+        ctx.file.data = b"region;amount\nNorth;5\nSouth;9\n"
+        ctx.modified = lambda: "2026-12-02T00:00:00Z"
+        second = connector_data_response(
+            ctx, _get_request({"region": "North", "country": "DE"})
+        )
+
+        self.assertEqual(first["data"]["results"], {"country": ["DE"], "value": ["10"]})
+        self.assertEqual(
+            second["data"]["results"], {"region": ["North"], "amount": ["5"]}
+        )
+        self.assertEqual(second["payload"]["form"], {"region": "North"})
+
+    def test_file_provider_without_file_drops_filter_params(self):
+        ctx = _file_provider(b"", path="/site/file-empty")
+        ctx.file = None
+
+        resp = connector_data_response(
+            ctx, _get_request({"country": "DE", "cachebust": "1"})
+        )
+
+        self.assertEqual(resp["data"]["results"], {})
+        self.assertEqual(resp["payload"]["form"], {})
 
 
 def test_suite():
