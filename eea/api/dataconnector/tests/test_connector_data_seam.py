@@ -2,6 +2,7 @@
 
 import copy
 import json
+import logging
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,7 +31,7 @@ from eea.api.dataconnector.interfaces import (
     IDataProvider,
     IFileDataProvider,
 )
-from eea.api.dataconnector.payload import reset_file_header_cache
+from eea.api.dataconnector.payload import reset_file_header_cache, reset_warned_drops
 
 ENDPOINT = "https://discodata.eea.europa.eu/sql"
 ADAPTER_POST = "eea.api.dataconnector.adapter.requests.post"
@@ -168,6 +169,8 @@ class ConnectorDataSeamBase(unittest.TestCase):
         self.addCleanup(breaker.reset)
         reset_file_header_cache()
         self.addCleanup(reset_file_header_cache)
+        reset_warned_drops()
+        self.addCleanup(reset_warned_drops)
 
         registry = RegistryStub(
             {
@@ -1197,6 +1200,164 @@ class TestCacheIdentitySeparation(ConnectorDataSeamBase):
         self.assertEqual(len(type_fake.calls), 2)
         self.assertIn("year = '2024'", type_fake.calls[0][1]["query"])
         self.assertIn("year = 2024", type_fake.calls[1][1]["query"])
+
+
+class TestDroppedNameLogging(ConnectorDataSeamBase):
+    """Verify WARN on result-column drops and DEBUG on other drops."""
+
+    def test_warns_once_per_provider_and_name_when_dropped_filter_matches_column(
+        self,
+    ):
+        ctx_a = _discodata_provider(path="/site/provider-a", parameters=["country"])
+        ctx_b = _discodata_provider(path="/site/provider-b", parameters=["country"])
+        fake = FakeDiscodata(
+            rows=[
+                {"country": "DE", "region": "North"},
+                {"country": "DE", "region": "South"},
+            ]
+        )
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            with self.assertLogs(
+                "eea.api.dataconnector.payload", level="DEBUG"
+            ) as logs_a:
+                connector_data_response(ctx_a, _get_request({"region": "North"}))
+                connector_data_response(ctx_a, _get_request({"region": "South"}))
+            with self.assertLogs(
+                "eea.api.dataconnector.payload", level="DEBUG"
+            ) as logs_b:
+                connector_data_response(ctx_b, _get_request({"region": "North"}))
+
+        warns_a = [r for r in logs_a.records if r.levelno == logging.WARNING]
+        warns_b = [r for r in logs_b.records if r.levelno == logging.WARNING]
+        self.assertEqual(len(warns_a), 1)
+        self.assertEqual(
+            warns_a[0].getMessage(),
+            "connector-data dropped undeclared filter region "
+            "matching a result column on /site/provider-a",
+        )
+        self.assertEqual(len(warns_b), 1)
+        self.assertEqual(
+            warns_b[0].getMessage(),
+            "connector-data dropped undeclared filter region "
+            "matching a result column on /site/provider-b",
+        )
+
+    def test_warns_even_on_cache_hit_when_bare_request_populated_cache(self):
+        ctx = _discodata_provider(path="/site/cached-warn", parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE", "region": "North"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            connector_data_response(ctx, _get_request())
+            with self.assertLogs(
+                "eea.api.dataconnector.payload", level="WARNING"
+            ) as logs:
+                connector_data_response(ctx, _get_request({"region": "North"}))
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(
+            logs.records[0].getMessage(),
+            "connector-data dropped undeclared filter region "
+            "matching a result column on /site/cached-warn",
+        )
+
+    def test_empty_parameters_provider_warns_when_dropped_name_matches_column(self):
+        ctx = _discodata_provider(path="/site/empty-warn", parameters=[])
+        fake = FakeDiscodata(rows=[{"country": "DE"}, {"country": "FR"}])
+
+        with patch(ADAPTER_POST, side_effect=fake), self.assertLogs(
+            "eea.api.dataconnector.payload", level="WARNING"
+        ) as logs:
+            connector_data_response(ctx, _get_request({"country": "DE"}))
+
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(
+            logs.records[0].getMessage(),
+            "connector-data dropped undeclared filter country "
+            "matching a result column on /site/empty-warn",
+        )
+
+    def test_dropped_body_data_query_row_matching_column_warns_and_junk_logs_debug(
+        self,
+    ):
+        ctx = _discodata_provider(path="/site/dq-warn", parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE", "region": "North"}])
+        rows = [
+            {
+                "i": "region",
+                "o": "eea.api.dataconnector.queryparser._equal",
+                "v": "North",
+            },
+            {
+                "i": "junk",
+                "o": "eea.api.dataconnector.queryparser._equal",
+                "v": "1",
+            },
+        ]
+
+        with patch(ADAPTER_POST, side_effect=fake), self.assertLogs(
+            "eea.api.dataconnector.payload", level="DEBUG"
+        ) as logs:
+            connector_data_response(ctx, _post_request(body={"data_query": rows}))
+
+        warns = [r for r in logs.records if r.levelno == logging.WARNING]
+        debugs = [r for r in logs.records if r.levelno == logging.DEBUG]
+        self.assertEqual(len(warns), 1)
+        self.assertEqual(
+            warns[0].getMessage(),
+            "connector-data dropped undeclared filter region "
+            "matching a result column on /site/dq-warn",
+        )
+        self.assertTrue(any("junk" in r.getMessage() for r in debugs))
+
+    def test_junk_extra_conditions_and_file_drops_log_debug_only(self):
+        ctx = _discodata_provider(path="/site/debug-only", parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+        cond = [{"eq": ["status", {"literal": "active"}]}]
+
+        with patch(ADAPTER_POST, side_effect=fake), self.assertLogs(
+            "eea.api.dataconnector.payload", level="DEBUG"
+        ) as discodata_logs:
+            connector_data_response(
+                ctx,
+                _post_request(
+                    form={"utm_source": "x"},
+                    body={
+                        "form": {
+                            "country": "DE",
+                            "cachebust": "1",
+                            "extra_conditions": cond,
+                        }
+                    },
+                ),
+            )
+
+        discodata_warns = [
+            r for r in discodata_logs.records if r.levelno >= logging.WARNING
+        ]
+        discodata_debugs = "\n".join(
+            r.getMessage() for r in discodata_logs.records if r.levelno == logging.DEBUG
+        )
+        self.assertEqual(discodata_warns, [])
+        self.assertIn("cachebust", discodata_debugs)
+        self.assertIn("extra_conditions", discodata_debugs)
+        self.assertIn("utm_source", discodata_debugs)
+
+        file_ctx = _file_provider(b"country,value\nDE,10\n", path="/site/file-debug")
+        with self.assertLogs(
+            "eea.api.dataconnector.payload", level="DEBUG"
+        ) as file_logs:
+            connector_data_response(
+                file_ctx, _get_request({"country": "DE", "cachebust": "1"})
+            )
+
+        file_warns = [r for r in file_logs.records if r.levelno >= logging.WARNING]
+        file_debugs = "\n".join(
+            r.getMessage() for r in file_logs.records if r.levelno == logging.DEBUG
+        )
+        self.assertEqual(file_warns, [])
+        self.assertIn("cachebust", file_debugs)
 
 
 def test_suite():

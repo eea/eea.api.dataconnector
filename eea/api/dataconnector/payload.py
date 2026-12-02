@@ -1,6 +1,7 @@
 """Canonical connector request payload helpers."""
 
 import json
+import logging
 import re
 from collections import OrderedDict
 from threading import Lock
@@ -13,6 +14,8 @@ from eea.api.dataconnector.interfaces import (
 )
 from eea.api.dataconnector.io_csv import read_csv_headers
 from eea.api.dataconnector.utils import parse_positive_int
+
+logger = logging.getLogger(__name__)
 
 FILTER_OPERATORS = (
     "gt",
@@ -34,6 +37,9 @@ _ZODB_INITIAL_SERIAL = b"\x00" * 8
 _FILE_HEADER_CACHE_MAX = 512
 _file_header_cache = OrderedDict()
 _file_header_lock = Lock()
+_WARNED_DROPS_MAX = 2048
+_warned_drops = OrderedDict()
+_warned_drops_lock = Lock()
 
 _OPS_PATTERN = "|".join(FILTER_OPERATORS)
 _TYPES_PATTERN = "|".join(FILTER_TYPES)
@@ -163,16 +169,65 @@ def _stored_data_query(context):
     return list(stored) if stored else []
 
 
-def _effective_data_query(context, body_data_query, allowed_indexes=None):
-    """Return allowed request ``data_query`` rows, or stored provider rows."""
-    rows = list(body_data_query or ())
-    if allowed_indexes is not None:
-        rows = [
-            row
-            for row in rows
-            if isinstance(row, dict) and row.get("i") in allowed_indexes
-        ]
-    return rows or _stored_data_query(context)
+def reset_warned_drops():
+    """Clear the per-process set of already-warned dropped filters."""
+    with _warned_drops_lock:
+        _warned_drops.clear()
+
+
+def _mark_warned(context_path, name):
+    """Record ``(context_path, name)`` and return True if it was not yet warned."""
+    key = (context_path, name)
+    with _warned_drops_lock:
+        if key in _warned_drops:
+            return False
+        _warned_drops[key] = True
+        while len(_warned_drops) > _WARNED_DROPS_MAX:
+            _warned_drops.popitem(last=False)
+        return True
+
+
+def _is_expand_key(key):
+    return key == "expand" or key.startswith("expand.")
+
+
+def _dropped_form_name(key):
+    if _is_expand_key(key):
+        return None
+    return parse_filter_key(key)[0]
+
+
+def _partition_form(merged, predicate):
+    form = {}
+    dropped = set()
+    for key, value in merged.items():
+        if predicate(key, value):
+            form[key] = value
+            continue
+        name = _dropped_form_name(key)
+        if name:
+            dropped.add(name)
+    return form, dropped
+
+
+def _row_index(row):
+    if not isinstance(row, dict):
+        return None
+    index = row.get("i")
+    return str(index) if index else None
+
+
+def _partition_data_query(context, body_data_query, allowed_indexes):
+    allowed = []
+    dropped = set()
+    for row in body_data_query or ():
+        index = _row_index(row)
+        if index and index in allowed_indexes:
+            allowed.append(row)
+            continue
+        if index:
+            dropped.add(index)
+    return allowed or _stored_data_query(context), dropped
 
 
 def _is_allowed_entry(key, value, indexes):
@@ -229,24 +284,35 @@ def _canonical_discodata(context, merged, body_data_query):
     raw = aq_base(context)
     declared = set(getParameters(getattr(raw, "parameters", None)) or ())
     has_db_version = "DB_VERSION" in (getattr(raw, "sql_query", None) or "")
-    form = {
-        key: value
-        for key, value in merged.items()
-        if _is_allowed_discodata_entry(key, value, declared, has_db_version)
-    }
+    form, dropped_form = _partition_form(
+        merged,
+        lambda key, value: _is_allowed_discodata_entry(
+            key, value, declared, has_db_version
+        ),
+    )
     if has_db_version:
         form["db_version"] = merged.get("db_version") or "latest"
-    return form, _effective_data_query(context, body_data_query, declared)
+    data_query, dropped_rows = _partition_data_query(context, body_data_query, declared)
+    return form, data_query, frozenset(dropped_form | dropped_rows)
 
 
 def _canonical_file(context, merged, body_data_query):
     headers = _file_headers(context)
-    form = {
-        key: value
-        for key, value in merged.items()
-        if _is_allowed_entry(key, value, headers)
-    }
-    return form, _effective_data_query(context, body_data_query, headers)
+    form, dropped_form = _partition_form(
+        merged,
+        lambda key, value: _is_allowed_entry(key, value, headers),
+    )
+    data_query, dropped_rows = _partition_data_query(context, body_data_query, headers)
+    return form, data_query, frozenset(dropped_form | dropped_rows)
+
+
+def canonicalize_request(context, query_form=None, body_form=None, data_query=None):
+    """Return ``(form, data_query, dropped)`` for execution, echo, and logging."""
+    merged = dict(query_form or {})
+    merged.update(body_form or {})
+    if provider_kind(context) == "connector":
+        return _canonical_discodata(context, merged, data_query)
+    return _canonical_file(context, merged, data_query)
 
 
 def canonical_form(context, query_form=None, body_form=None, data_query=None):
@@ -257,8 +323,34 @@ def canonical_form(context, query_form=None, body_form=None, data_query=None):
     ``DB_VERSION``. File providers allow CSV header columns and pagination
     controls.
     """
-    merged = dict(query_form or {})
-    merged.update(body_form or {})
-    if provider_kind(context) == "connector":
-        return _canonical_discodata(context, merged, data_query)
-    return _canonical_file(context, merged, data_query)
+    form, effective_query, _ = canonicalize_request(
+        context, query_form, body_form, data_query
+    )
+    return form, effective_query
+
+
+def _result_columns(context, results):
+    if provider_kind(context) != "connector" or not isinstance(results, dict):
+        return frozenset()
+    return frozenset(results.keys()) - CONTROL_KEYS
+
+
+def log_dropped_names(context, context_path, dropped, results):
+    """Warn once per ``(path, name)`` on result-column drops; debug other drops."""
+    if not dropped:
+        return
+    columns = _result_columns(context, results)
+    for name in sorted(dropped - columns):
+        logger.debug(
+            "connector-data dropped request parameter %s on %s",
+            name,
+            context_path,
+        )
+    for name in sorted(dropped & columns):
+        if _mark_warned(context_path, name):
+            logger.warning(
+                "connector-data dropped undeclared filter %s "
+                "matching a result column on %s",
+                name,
+                context_path,
+            )

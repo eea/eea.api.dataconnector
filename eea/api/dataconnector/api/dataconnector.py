@@ -28,8 +28,9 @@ from eea.api.dataconnector.interfaces import (
 )
 from eea.api.dataconnector.payload import (
     cache_identity,
-    canonical_form,
+    canonicalize_request,
     context_cache_revision as _context_cache_revision,
+    log_dropped_names,
     provider_kind,
 )
 
@@ -154,25 +155,22 @@ class ConnectorData:
             self.body["form"] = {}
         self.request["BODY"] = json.dumps(self.body)
 
-    def _payload(self):
-        """Return the public request identity used for frontend preload reuse.
+    def _canonical_request(self):
+        """Return the public request identity and dropped parameter names.
 
         Authentication belongs in headers or cookies and is intentionally not
         included in this response metadata.
         """
-        form, data_query = canonical_form(
+        form, data_query, dropped = canonicalize_request(
             self.context,
             self.request.form,
             self.body.get("form", {}),
             self.body.get("data_query"),
         )
-        return {
-            "data_query": data_query,
-            "form": form,
-        }
+        return {"data_query": data_query, "form": form}, dropped
 
-    def _payload_hash(self, payload=None):
-        identity = cache_identity(self._payload() if payload is None else payload)
+    def _payload_hash(self, payload):
+        identity = cache_identity(payload)
         return hashlib.md5(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     @ram.cache(_connector_data_cache_key)
@@ -201,7 +199,7 @@ class ConnectorData:
         else:
             path = self.context.absolute_url()
 
-        payload = self._payload()
+        payload, dropped = self._canonical_request()
 
         result = {
             "connector-data": {
@@ -221,11 +219,13 @@ class ConnectorData:
         context_path = "/".join(self.context.getPhysicalPath())
         payload_hash = self._payload_hash(payload)
         context_revision = _context_cache_revision(self.context)
-        result["connector-data"]["data"] = self._expand_connector_data(
+        data = self._expand_connector_data(
             context_path,
             payload_hash,
             context_revision,
         )
+        result["connector-data"]["data"] = data
+        log_dropped_names(self.context, context_path, dropped, data["results"])
 
         return result
 
