@@ -23,12 +23,10 @@ from zExceptions import NotFound
 
 # eea imports
 from eea.api.dataconnector.interfaces import (
-    IConnectorDataProvider,
     IDataProvider,
     IElasticDataProvider,
-    IFileDataProvider,
 )
-from eea.api.dataconnector.payload import canonical_form
+from eea.api.dataconnector.payload import canonical_form, provider_kind
 
 # Set the default logging level to ERROR
 log_level = os.environ.get("LOG_LEVEL", "ERROR")
@@ -146,15 +144,10 @@ def _get_virtual_connector_data(context):
 
 def _provider_name(context):
     """Select the provider adapter without acquiring a parent file."""
-    has_file = getattr(aq_base(context), "file", None) is not None
-    is_file_provider = IFileDataProvider.providedBy(context)
-    is_connector_provider = IConnectorDataProvider.providedBy(context)
-
-    if is_file_provider and (has_file or not is_connector_provider):
-        return "file"
-    if is_connector_provider:
-        return "connector"
-    raise ComponentLookupError("No data provider found")
+    kind = provider_kind(context)
+    if not kind:
+        raise ComponentLookupError("No data provider found")
+    return kind
 
 
 @implementer(IExpandableElement)
@@ -167,13 +160,12 @@ class ConnectorData:
         self.body = None
 
     def _ensure_request_body(self):
-        context_data_query = getattr(aq_base(self.context), "data_query", None)
         try:
             self.body = json_body(self.request)
         except Exception:
             self.body = {}
-        if not self.body.get("data_query") and context_data_query is not None:
-            self.body["data_query"] = context_data_query
+        if not self.body.get("data_query"):
+            self.body["data_query"] = []
         if not self.body.get("form"):
             self.body["form"] = {}
         self.request["BODY"] = json.dumps(self.body)
@@ -184,12 +176,15 @@ class ConnectorData:
         Authentication belongs in headers or cookies and is intentionally not
         included in this response metadata.
         """
+        form, data_query = canonical_form(
+            self.context,
+            self.request.form,
+            self.body.get("form", {}),
+            self.body.get("data_query"),
+        )
         return {
-            "data_query": self.body.get("data_query", []),
-            "form": canonical_form(
-                self.request.form,
-                self.body.get("form", {}),
-            ),
+            "data_query": data_query,
+            "form": form,
         }
 
     def _payload_hash(self):

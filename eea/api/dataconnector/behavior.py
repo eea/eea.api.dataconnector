@@ -113,7 +113,7 @@ class DataProviderForFiles:
         if page >= 1 and nrOfHits >= 1:
             data = data[(page - 1) * nrOfHits : page * nrOfHits]
 
-        data_query = computeDataQuery(self.request)
+        data_query = computeDataQuery(self.context, self.request)
 
         return {
             "results": filteredData(data, data_query),

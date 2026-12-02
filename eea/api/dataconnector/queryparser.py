@@ -8,7 +8,11 @@ from plone.restapi.deserializer import json_body
 from zope.component import getUtility
 from zope.dottedname.resolve import resolve
 
-from eea.api.dataconnector.payload import canonical_form, parse_filter_key
+from eea.api.dataconnector.payload import (
+    canonical_form,
+    getParameters,
+    parse_filter_key,
+)
 
 Row = namedtuple("Row", ["index", "values", "table", "collate"])
 
@@ -18,19 +22,16 @@ def parseQuery(context, request):
     reg = getUtility(IRegistry)
     conditions = []
     body = json_body(request)
-    form = canonical_form(request.form, body.get("form", {}))
-    data_query = body.get("data_query", [])
-    # Compute data_query from form
-    form_data_query = getDataQuery(form)
-    # Merge queries
+    form, data_query = canonical_form(
+        context, request.form, body.get("form", {}), body.get("data_query")
+    )
+    parameters = getParameters(context.parameters)
+    form_data_query = [
+        row for row in getDataQuery(form) if parameters and row.get("i") in parameters
+    ]
     _data_query = mergeLists(data_query, form_data_query)
-    # Parse sql query
     db_version = form.get("db_version") or "latest"
     sql_parsed = getParsedSQLQuery(context, db_version)
-    # Get extra conditions
-    extra_conditions = form.get("extra_conditions", [])
-    # Get context properties
-    parameters = getParameters(context.parameters)
     required_parameters = context.required_parameters
     collate = context.collate
     # Get indexes
@@ -67,7 +68,6 @@ def parseQuery(context, request):
             if isinstance(condition, list):
                 condition = {"and": condition}
             conditions.append(condition)
-    conditions += extra_conditions
 
     return {
         "query": sql_parsed,
@@ -126,26 +126,6 @@ def getValue(form, parameter):
     return value
 
 
-def getParameters(params_expression):
-    """get parameters"""
-    parameters = {}
-    table = None
-    param = None
-    if not params_expression:
-        return None
-    for row in params_expression:
-        expression = row.split("*")
-        if len(expression) == 1:
-            table = ""
-            param = row
-        elif len(expression) == 2:
-            table = expression[0]
-            param = expression[1]
-        if param:
-            parameters[param] = table
-    return parameters
-
-
 def getDataQuery(form):
     """get data query"""
     data = []
@@ -172,16 +152,14 @@ def convertValue(value, dataType):
     return value
 
 
-def computeDataQuery(request):
+def computeDataQuery(context, request):
     """compute data_query"""
     body = json_body(request)
-    form = canonical_form(request.form, body.get("form", {}))
-    data_query = body.get("data_query") or []
-    # Compute data_query from form
+    form, data_query = canonical_form(
+        context, request.form, body.get("form", {}), body.get("data_query")
+    )
     form_data_query = getDataQuery(form)
-    # Merge queries
-    _data_query = mergeLists(data_query, form_data_query)
-    return _data_query
+    return mergeLists(data_query, form_data_query)
 
 
 def getWhereStatement(row, op="eq"):
