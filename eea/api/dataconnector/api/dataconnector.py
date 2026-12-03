@@ -23,12 +23,16 @@ from zExceptions import NotFound
 
 # eea imports
 from eea.api.dataconnector.interfaces import (
-    IConnectorDataProvider,
     IDataProvider,
     IElasticDataProvider,
-    IFileDataProvider,
 )
-from eea.api.dataconnector.payload import canonical_form
+from eea.api.dataconnector.payload import (
+    cache_identity,
+    canonicalize_request,
+    echo_payload,
+    log_dropped_names,
+)
+from eea.api.dataconnector.providers import context_cache_revision, provider_kind
 
 # Set the default logging level to ERROR
 log_level = os.environ.get("LOG_LEVEL", "ERROR")
@@ -53,7 +57,6 @@ handler.setFormatter(formatter)
 logger.addHandler(handler)
 
 _MISSING = object()
-_ZODB_INITIAL_SERIAL = b"\x00" * 8
 
 
 def _connector_data_cache_key(
@@ -64,26 +67,6 @@ def _connector_data_cache_key(
     context_revision,
 ):
     return (context_path, payload_hash, context_revision)
-
-
-def _context_cache_revision(context):
-    """Return a stable revision that changes when provider content is edited."""
-    context = aq_base(context)
-    serial = getattr(context, "_p_serial", None)
-    if serial == _ZODB_INITIAL_SERIAL:
-        serial = None
-    if serial:
-        try:
-            serial = serial.hex()
-        except AttributeError:
-            serial = str(serial)
-
-    modified = getattr(context, "modified", None)
-    if callable(modified):
-        modified = modified()
-    modified = "" if modified is None else str(modified)
-
-    return ":".join(value for value in (serial, modified) if value)
 
 
 def _normalize_provider_data(data):
@@ -146,15 +129,10 @@ def _get_virtual_connector_data(context):
 
 def _provider_name(context):
     """Select the provider adapter without acquiring a parent file."""
-    has_file = getattr(aq_base(context), "file", None) is not None
-    is_file_provider = IFileDataProvider.providedBy(context)
-    is_connector_provider = IConnectorDataProvider.providedBy(context)
-
-    if is_file_provider and (has_file or not is_connector_provider):
-        return "file"
-    if is_connector_provider:
-        return "connector"
-    raise ComponentLookupError("No data provider found")
+    kind = provider_kind(context)
+    if not kind:
+        raise ComponentLookupError("No data provider found")
+    return kind
 
 
 @implementer(IExpandableElement)
@@ -167,35 +145,33 @@ class ConnectorData:
         self.body = None
 
     def _ensure_request_body(self):
-        context_data_query = getattr(aq_base(self.context), "data_query", None)
         try:
             self.body = json_body(self.request)
         except Exception:
             self.body = {}
-        if not self.body.get("data_query") and context_data_query is not None:
-            self.body["data_query"] = context_data_query
+        if not self.body.get("data_query"):
+            self.body["data_query"] = []
         if not self.body.get("form"):
             self.body["form"] = {}
         self.request["BODY"] = json.dumps(self.body)
 
-    def _payload(self):
-        """Return the public request identity used for frontend preload reuse.
+    def _canonical_request(self):
+        """Return the public request identity and dropped parameter names.
 
         Authentication belongs in headers or cookies and is intentionally not
         included in this response metadata.
         """
-        return {
-            "data_query": self.body.get("data_query", []),
-            "form": canonical_form(
-                self.request.form,
-                self.body.get("form", {}),
-            ),
-        }
+        form, data_query, dropped = canonicalize_request(
+            self.context,
+            self.request.form,
+            self.body.get("form", {}),
+            self.body.get("data_query"),
+        )
+        return {"data_query": data_query, "form": form}, dropped
 
-    def _payload_hash(self):
-        return hashlib.md5(
-            json.dumps(self._payload(), sort_keys=True).encode()
-        ).hexdigest()
+    def _payload_hash(self, payload):
+        identity = cache_identity(payload)
+        return hashlib.md5(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     @ram.cache(_connector_data_cache_key)
     def _expand_connector_data(
@@ -223,7 +199,8 @@ class ConnectorData:
         else:
             path = self.context.absolute_url()
 
-        payload = self._payload()
+        payload, dropped = self._canonical_request()
+        echoed = echo_payload(payload, self.request.form, self.body.get("form", {}))
 
         result = {
             "connector-data": {
@@ -233,7 +210,7 @@ class ConnectorData:
                     "results": {},
                     "metadata": {},
                 },
-                "payload": payload,
+                "payload": echoed,
             }
         }
 
@@ -241,13 +218,15 @@ class ConnectorData:
             return result
 
         context_path = "/".join(self.context.getPhysicalPath())
-        payload_hash = self._payload_hash()
-        context_revision = _context_cache_revision(self.context)
-        result["connector-data"]["data"] = self._expand_connector_data(
+        payload_hash = self._payload_hash(payload)
+        context_revision = context_cache_revision(self.context)
+        data = self._expand_connector_data(
             context_path,
             payload_hash,
             context_revision,
         )
+        result["connector-data"]["data"] = data
+        log_dropped_names(self.context, context_path, dropped, data["results"])
 
         return result
 

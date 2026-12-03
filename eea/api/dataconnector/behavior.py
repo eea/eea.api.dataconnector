@@ -2,18 +2,17 @@
 
 import csv
 import logging
-from io import StringIO
 
 from plone.app.dexterity.behaviors.metadata import DCFieldProperty, MetadataBase
 from plone.dexterity.interfaces import IDexterityContent
-from plone.restapi.deserializer import json_body
 from zope.component import adapter
 from zope.interface import implementer
 from zope.publisher.interfaces.browser import IBrowserRequest
 
-from eea.api.dataconnector.queryparser import computeDataQuery
+from eea.api.dataconnector.io_csv import iter_csv_rows
 from eea.api.dataconnector.queryfilter import filteredData
-from eea.api.dataconnector.io_csv import CsvReader
+from eea.api.dataconnector.queryparser import computeDataQuery
+from eea.api.dataconnector.utils import parse_positive_int
 
 
 from .interfaces import (
@@ -47,6 +46,14 @@ class DataConnector(MetadataBase):
     readme = DCFieldProperty(IDataConnector["readme"])
 
 
+def _row_to_dict(headers, row):
+    """Map one CSV data row to a dict keyed by header column names."""
+    return {
+        (headers[idx] if idx < len(headers) else f"column_{idx + 1}"): cell
+        for idx, cell in enumerate(row)
+    }
+
+
 @implementer(IDataProvider)
 @adapter(IFileDataProvider, IBrowserRequest)
 class DataProviderForFiles:
@@ -58,40 +65,14 @@ class DataProviderForFiles:
 
     def fileToJson(self, file):
         """Convert binary file data to JSON"""
-        if not file:
+        rows = iter_csv_rows(file)
+        if rows is None:
             return None
-        data = file.data
-        if not data:
-            return None
-
-        buff = None
-        encodings = ["latin1", "iso-8859-1", "cp1252", "utf-8-sig"]
-        for encoding in encodings:
-            try:
-                buff = StringIO(data.decode(encoding))
-            except UnicodeDecodeError:
-                continue
-
-        if not buff:
-            return None
-
         try:
-            data = []
-            headers = []
-            i = -1
-            for row in CsvReader(buff):
-                i += 1
-                j = -1
-                for cell in row:
-                    if i == 0:
-                        headers.append(cell)
-                        continue
-                    j += 1
-                    if i > len(data):
-                        data.append({})
-                    key = headers[j] if j < len(headers) else f"column_{j + 1}"
-                    data[i - 1][key] = cell
-            return data
+            headers = next(rows, None)
+            if headers is None:
+                return []
+            return [_row_to_dict(headers, row) for row in rows]
         except csv.Error:
             return None
 
@@ -99,10 +80,6 @@ class DataProviderForFiles:
     def provided_data(self):
         """provided data"""
         file = self.context.file
-
-        page = json_body(self.request).get("form", {}).get("p", 0)
-        nrOfHits = json_body(self.request).get("form", {}).get("nrOfHits", 0)
-
         if not file:
             return {"results": {}, "metadata": {}}
 
@@ -110,10 +87,11 @@ class DataProviderForFiles:
         if not data:
             return {"results": {}, "metadata": {}}
 
-        if page >= 1 and nrOfHits >= 1:
-            data = data[(page - 1) * nrOfHits : page * nrOfHits]
-
-        data_query = computeDataQuery(self.request)
+        form, data_query = computeDataQuery(self.context, self.request)
+        page = parse_positive_int(form.get("p"))
+        nr_of_hits = parse_positive_int(form.get("nrOfHits"))
+        if page and nr_of_hits:
+            data = data[(page - 1) * nr_of_hits : page * nr_of_hits]
 
         return {
             "results": filteredData(data, data_query),

@@ -626,23 +626,19 @@ class EmptyProviderDataTest(unittest.TestCase):
             },
         )
 
-    @patch("eea.api.dataconnector.behavior.json_body", return_value={"form": {}})
-    def test_file_provider_without_file(self, json_body):
+    def test_file_provider_without_file(self):
         context = SimpleNamespace(file=None)
 
         data = DataProviderForFiles(context, object()).provided_data
 
         self.assertEqual(data, {"results": {}, "metadata": {}})
-        json_body.assert_called()
 
-    @patch("eea.api.dataconnector.behavior.json_body", return_value={"form": {}})
-    def test_file_provider_without_rows(self, json_body):
+    def test_file_provider_without_rows(self):
         context = SimpleNamespace(file=SimpleNamespace(data=b""))
 
         data = DataProviderForFiles(context, object()).provided_data
 
         self.assertEqual(data, {"results": {}, "metadata": {}})
-        json_body.assert_called()
 
 
 def test_suite():

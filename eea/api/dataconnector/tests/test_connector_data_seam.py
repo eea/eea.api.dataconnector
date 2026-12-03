@@ -1,0 +1,1875 @@
+"""Seam characterisation tests for @connector-data."""
+
+import copy
+import json
+import logging
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from Acquisition import Implicit
+from plone.memoize.interfaces import ICacheChooser
+from plone.memoize.ram import RAMCacheAdapter
+from plone.registry.interfaces import IRegistry
+from plone.restapi.interfaces import IExpandableElement
+from zope.component import provideAdapter, provideUtility
+from zope.component.testing import setUp as componentSetUp
+from zope.component.testing import tearDown as componentTearDown
+from zope.interface import Interface, alsoProvides
+from zope.publisher.interfaces.browser import IBrowserRequest
+from zope.ramcache.ram import RAMCache
+
+from eea.api.dataconnector import breaker
+from eea.api.dataconnector.adapter import DataProviderForConnectors
+from eea.api.dataconnector.api.dataconnector import (
+    ConnectorData,
+    connector_data_response,
+)
+from eea.api.dataconnector.behavior import DataProviderForFiles
+from eea.api.dataconnector.interfaces import (
+    IConnectorDataProvider,
+    IDataProvider,
+    IFileDataProvider,
+)
+from eea.api.dataconnector.payload import reset_warned_drops
+from eea.api.dataconnector.providers import reset_file_header_cache
+
+ENDPOINT = "https://discodata.eea.europa.eu/sql"
+ADAPTER_POST = "eea.api.dataconnector.adapter.requests.post"
+
+
+class ServiceRequest(dict):
+    """Minimal browser request double carrying URL form params and JSON body."""
+
+    def __init__(self, form=None, body=None):
+        super().__init__()
+        self.form = dict(form or {})
+        self["BODY"] = "" if body is None else json.dumps(body)
+
+
+def _get_request(form=None):
+    req = ServiceRequest(form=form)
+    alsoProvides(req, IBrowserRequest)
+    return req
+
+
+def _post_request(body=None, form=None):
+    req = ServiceRequest(form=form, body={} if body is None else body)
+    alsoProvides(req, IBrowserRequest)
+    return req
+
+
+class LocalCacheChooser:
+    """Give each memoized function an isolated RAMCache."""
+
+    def __init__(self):
+        self.ramcache = RAMCache()
+
+    def __call__(self, fun_name):
+        return RAMCacheAdapter(ramcache=self.ramcache, globalkey=fun_name)
+
+
+class RegistryStub(dict):
+    """Minimal registry utility for querystring operation lookups."""
+
+
+class FakeResponse:
+    """Minimal requests.Response double."""
+
+    status_code = 200
+    text = ""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def json(self):
+        return self.payload
+
+
+class FakeDiscodata:
+    """Fake Discodata endpoint recording upstream calls and returning rows."""
+
+    def __init__(self, rows=None, responder=None):
+        self.rows = list(rows or [])
+        self.responder = responder
+        self.calls = []
+
+    def __call__(self, endpoint, data=None, timeout=None):
+        sent = dict(data or {})
+        self.calls.append((endpoint, sent))
+        if self.responder is not None:
+            payload = self.responder(sent)
+        else:
+            payload = {"results": copy.deepcopy(self.rows)}
+        return FakeResponse(payload)
+
+
+class ProviderContext(Implicit):
+    """Acquisition-aware provider context stub."""
+
+    def __init__(self, path="/site/provider", is_virtual=False):
+        self._path = path
+        self.is_virtual = is_virtual
+
+    def absolute_url(self):
+        return f"http://example.com{self._path}"
+
+    def getPhysicalPath(self):
+        return tuple(self._path.split("/"))
+
+
+def _discodata_provider(
+    path="/site/provider",
+    sql_query="SELECT * FROM tbl",
+    parameters=None,
+    required_parameters=None,
+    data_query=None,
+    collate="",
+    readme="",
+    endpoint_url=ENDPOINT,
+    modified="2026-12-01T00:00:00Z",
+    is_virtual=False,
+    parent=None,
+):
+    ctx = ProviderContext(path=path, is_virtual=is_virtual)
+    alsoProvides(ctx, IConnectorDataProvider)
+    ctx.sql_query = sql_query
+    ctx.parameters = list(parameters or [])
+    ctx.required_parameters = list(required_parameters or [])
+    ctx.data_query = data_query
+    ctx.collate = collate
+    ctx.readme = readme
+    ctx.endpoint_url = endpoint_url
+    ctx.modified = lambda: modified
+    if parent is not None:
+        return ctx.__of__(parent)
+    return ctx
+
+
+def _file_provider(
+    csv_bytes,
+    path="/site/file-provider",
+    data_query=None,
+    modified="2026-12-01T00:00:00Z",
+):
+    ctx = ProviderContext(path=path)
+    alsoProvides(ctx, IFileDataProvider)
+    ctx.file = SimpleNamespace(data=csv_bytes)
+    ctx.data_query = data_query
+    ctx.modified = lambda: modified
+    return ctx
+
+
+class ConnectorDataSeamBase(unittest.TestCase):
+    """Base fixture wiring @connector-data adapters and an isolated cache."""
+
+    def setUp(self):
+        componentSetUp()
+        self.addCleanup(componentTearDown)
+        breaker.reset()
+        self.addCleanup(breaker.reset)
+        reset_file_header_cache()
+        self.addCleanup(reset_file_header_cache)
+        reset_warned_drops()
+        self.addCleanup(reset_warned_drops)
+
+        registry = RegistryStub(
+            {
+                "plone.app.querystring.operation.string.is.operation": (
+                    "plone.app.querystring.queryparser._equal"
+                ),
+                "plone.app.querystring.operation.selection.any.operation": (
+                    "plone.app.querystring.queryparser._contains"
+                ),
+            }
+        )
+        provideUtility(registry, IRegistry)
+        provideUtility(LocalCacheChooser(), ICacheChooser)
+
+        provideAdapter(
+            ConnectorData,
+            adapts=(IConnectorDataProvider, Interface),
+            provides=IExpandableElement,
+            name="connector-data",
+        )
+        provideAdapter(
+            ConnectorData,
+            adapts=(IFileDataProvider, Interface),
+            provides=IExpandableElement,
+            name="connector-data",
+        )
+        provideAdapter(
+            DataProviderForConnectors,
+            adapts=(IConnectorDataProvider, IBrowserRequest),
+            provides=IDataProvider,
+            name="connector",
+        )
+        provideAdapter(
+            DataProviderForFiles,
+            adapts=(IFileDataProvider, IBrowserRequest),
+            provides=IDataProvider,
+            name="file",
+        )
+
+
+class TestConnectorDataSeamBaseline(ConnectorDataSeamBase):
+    """Pin current invariant @connector-data behaviour before allow-list changes."""
+
+    def _rows_by_country(self, sent):
+        sql = sent.get("query", "")
+        if "'DE'" in sql:
+            return {"results": [{"country": "DE", "year": 2024, "region": "North"}]}
+        if "'FR'" in sql:
+            return {"results": [{"country": "FR", "year": 2024, "region": "South"}]}
+        return {
+            "results": [
+                {"country": "DE", "year": 2024, "region": "North"},
+                {"country": "FR", "year": 2023, "region": "South"},
+            ]
+        }
+
+    def test_declared_filters_get_post_operators_and_cache_hit(self):
+        ctx = _discodata_provider(parameters=["t*country", "year"])
+        fake = FakeDiscodata(responder=self._rows_by_country)
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            de_first = connector_data_response(ctx, _get_request({"country": "DE"}))
+            de_second = connector_data_response(ctx, _get_request({"country": "DE"}))
+            fr_resp = connector_data_response(ctx, _get_request({"country": "FR"}))
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("t.country = 'DE'", fake.calls[0][1]["query"])
+        self.assertIn("t.country = 'FR'", fake.calls[1][1]["query"])
+        self.assertEqual(
+            de_first["data"]["results"],
+            {"country": ["DE"], "year": [2024], "region": ["North"]},
+        )
+        self.assertEqual(de_second["data"]["results"], de_first["data"]["results"])
+        self.assertEqual(
+            fr_resp["data"]["results"],
+            {"country": ["FR"], "year": [2024], "region": ["South"]},
+        )
+        self.assertEqual(de_first["payload"]["form"]["country"], "DE")
+        self.assertEqual(fr_resp["payload"]["form"]["country"], "FR")
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            override = connector_data_response(
+                ctx,
+                _post_request(
+                    form={"country": "DE"},
+                    body={"form": {"country": "FR", "year[gte]:int": "2024"}},
+                ),
+            )
+            in_resp = connector_data_response(
+                ctx, _get_request({"country[in]": "DE,FR"})
+            )
+
+        self.assertEqual(len(fake.calls), 4)
+        post_sql = fake.calls[2][1]["query"]
+        self.assertIn("t.country = 'FR'", post_sql)
+        self.assertIn("year >= 2024", post_sql)
+        self.assertEqual(override["payload"]["form"]["country"], "FR")
+        self.assertEqual(override["payload"]["form"]["year[gte]:int"], "2024")
+        in_sql = fake.calls[3][1]["query"]
+        self.assertIn("t.country IN ('DE', 'FR')", in_sql)
+        self.assertEqual(in_resp["payload"]["form"]["country[in]"], "DE,FR")
+
+    def test_stored_data_query_applies_to_sql_and_python_rows(self):
+        stored = [
+            {
+                "i": "country",
+                "o": "plone.app.querystring.operation.string.is",
+                "v": "DE",
+            },
+            {
+                "i": "region",
+                "o": "plone.app.querystring.operation.string.is",
+                "v": "North",
+            },
+        ]
+        ctx = _discodata_provider(parameters=["country"], data_query=stored)
+        fake = FakeDiscodata(
+            rows=[
+                {"country": "DE", "region": "North"},
+                {"country": "DE", "region": "South"},
+            ]
+        )
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(ctx, _get_request())
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("country = 'DE'", fake.calls[0][1]["query"])
+        self.assertEqual(
+            resp["data"]["results"],
+            {"country": ["DE"], "region": ["North"]},
+        )
+        self.assertEqual(resp["payload"]["data_query"], stored)
+
+    def test_required_parameters_gate_upstream_queries(self):
+        ctx = _discodata_provider(
+            parameters=["country"],
+            required_parameters=["country"],
+            readme="Readme text",
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            missing = connector_data_response(ctx, _get_request())
+            present_get = connector_data_response(ctx, _get_request({"country": "DE"}))
+            present_post = connector_data_response(
+                ctx, _post_request(body={"form": {"country": "DE"}})
+            )
+
+        self.assertEqual(
+            missing["data"], {"results": {}, "metadata": {"readme": "Readme text"}}
+        )
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("country = 'DE'", fake.calls[0][1]["query"])
+        self.assertEqual(present_get["data"]["results"], {"country": ["DE"]})
+        self.assertEqual(present_post["data"]["results"], {"country": ["DE"]})
+
+    def test_expand_params_excluded_from_cache_key_and_echo(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            bare = connector_data_response(ctx, _get_request({"country": "DE"}))
+            expanded = connector_data_response(
+                ctx,
+                _get_request(
+                    {
+                        "country": "DE",
+                        "expand": "connector-data",
+                        "expand.navigation.depth": "3",
+                    }
+                ),
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(expanded["data"], bare["data"])
+        self.assertNotIn("expand", expanded["payload"]["form"])
+        self.assertNotIn("expand.navigation.depth", expanded["payload"]["form"])
+
+    def test_db_version_with_placeholder_switches_sql_and_cache_entry(self):
+        ctx = _discodata_provider(
+            sql_query="SELECT * FROM db.DB_VERSION.tbl",
+            parameters=["country"],
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            omitted = connector_data_response(ctx, _get_request({"country": "DE"}))
+            empty = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": ""})
+            )
+            explicit_latest = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": "latest"})
+            )
+            v2 = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": "v2"})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("db.latest.tbl", fake.calls[0][1]["query"])
+        self.assertIn("db.v2.tbl", fake.calls[1][1]["query"])
+        self.assertEqual(omitted["payload"]["form"]["db_version"], "latest")
+        self.assertEqual(empty["payload"]["form"]["db_version"], "latest")
+        self.assertEqual(explicit_latest["payload"]["form"]["db_version"], "latest")
+        self.assertEqual(v2["payload"]["form"]["db_version"], "v2")
+
+    def test_discodata_pagination_forwarded_and_part_of_cache_key(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            connector_data_response(
+                ctx, _get_request({"country": "DE", "p": "2", "nrOfHits": "25"})
+            )
+            connector_data_response(
+                ctx, _get_request({"country": "DE", "p": "3", "nrOfHits": "25"})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(fake.calls[0][1]["p"], 2)
+        self.assertEqual(fake.calls[0][1]["nrOfHits"], 25)
+        self.assertEqual(fake.calls[1][1]["p"], 3)
+        self.assertEqual(fake.calls[1][1]["nrOfHits"], 25)
+
+    def test_virtual_providers_static_preload_and_dynamic_parent_path(self):
+        static_preload = {
+            "@id": "http://example.com/parent/DE/@connector-data",
+            "path": "http://example.com/parent",
+            "data": {"results": {"country": ["DE"]}, "metadata": {}},
+            "payload": {"data_query": [], "form": {"country": "DE"}},
+        }
+        static_ctx = _discodata_provider(path="/site/parent/DE", is_virtual=True)
+        static_ctx.connector_data = static_preload
+        fake = FakeDiscodata(rows=[{"country": "FR"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            static_resp = connector_data_response(
+                static_ctx, _get_request({"cachebust": "1"})
+            )
+
+        self.assertIs(static_resp, static_preload)
+        self.assertEqual(len(fake.calls), 0)
+
+        parent = ProviderContext(path="/site/parent")
+        dynamic_ctx = _discodata_provider(
+            path="/site/parent/DE",
+            parameters=["country"],
+            is_virtual=True,
+            parent=parent,
+        )
+        with patch(ADAPTER_POST, side_effect=fake):
+            dyn_first = connector_data_response(
+                dynamic_ctx, _get_request({"country": "DE"})
+            )
+            dyn_second = connector_data_response(
+                dynamic_ctx, _get_request({"country": "DE"})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(dyn_first["path"], "http://example.com/site/parent")
+        self.assertEqual(dyn_second["data"], dyn_first["data"])
+
+    def test_file_provider_filtering_cache_and_body_pagination(self):
+        csv_blob = b"country,value\nDE,10\nFR,20\nES,30\n"
+        ctx = _file_provider(csv_blob)
+
+        first = connector_data_response(ctx, _get_request({"country": "DE"}))
+        # Prove the second request hits the cache rather than re-reading the blob.
+        ctx.file.data = b"country,value\nDE,999\nFR,20\nES,30\n"
+        second = connector_data_response(
+            ctx,
+            _get_request(
+                {
+                    "country": "DE",
+                    "expand": "connector-data",
+                    "expand.breadcrumbs.depth": "1",
+                }
+            ),
+        )
+        ctx.file.data = csv_blob
+        paged = connector_data_response(
+            ctx, _post_request(body={"form": {"p": 2, "nrOfHits": 1}})
+        )
+
+        self.assertEqual(first["data"]["results"], {"country": ["DE"], "value": ["10"]})
+        self.assertEqual(first["payload"]["form"]["country"], "DE")
+        self.assertEqual(second["data"], first["data"])
+        self.assertNotIn("expand", second["payload"]["form"])
+        self.assertNotIn("expand.breadcrumbs.depth", second["payload"]["form"])
+        self.assertEqual(paged["data"]["results"], {"country": ["FR"], "value": ["20"]})
+
+
+class TestFilterKeyParsing(ConnectorDataSeamBase):
+    """Verify anchored name[op]:type key parsing at the @connector-data seam."""
+
+    def test_price_float_required_parameter_filters_instead_of_returning_empty(self):
+        ctx = _discodata_provider(
+            parameters=["price"],
+            required_parameters=["price"],
+        )
+        fake = FakeDiscodata(rows=[{"price": 3.5}, {"price": 9.0}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(
+                ctx, _post_request(body={"form": {"price:float": "3.5"}})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("price = 3.5", fake.calls[0][1]["query"])
+        self.assertEqual(resp["data"]["results"], {"price": [3.5]})
+        self.assertEqual(resp["payload"]["form"]["price:float"], "3.5")
+
+    def test_price_float_optional_parameter_and_operator_filter_sql(self):
+        ctx = _discodata_provider(parameters=["price"])
+        fake = FakeDiscodata(rows=[{"price": 1.0}, {"price": 3.5}, {"price": 9.0}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            eq_resp = connector_data_response(
+                ctx, _post_request(body={"form": {"price:float": "3.5"}})
+            )
+            gte_resp = connector_data_response(
+                ctx, _post_request(body={"form": {"price[gte]:float": "3.5"}})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("price = 3.5", fake.calls[0][1]["query"])
+        self.assertIn("price >= 3.5", fake.calls[1][1]["query"])
+        self.assertEqual(eq_resp["data"]["results"], {"price": [3.5]})
+        self.assertEqual(gte_resp["data"]["results"], {"price": [3.5, 9.0]})
+        self.assertEqual(eq_resp["payload"]["form"]["price:float"], "3.5")
+        self.assertEqual(gte_resp["payload"]["form"]["price[gte]:float"], "3.5")
+
+    def test_reversed_suffix_order_matches_standard_order(self):
+        ctx = _discodata_provider(parameters=["price"])
+        fake = FakeDiscodata(rows=[{"price": 1.0}, {"price": 3.5}, {"price": 9.0}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            standard = connector_data_response(
+                ctx, _post_request(body={"form": {"price[gte]:float": "3.5"}})
+            )
+            reversed_order = connector_data_response(
+                ctx, _post_request(body={"form": {"price:float[gte]": "3.5"}})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(fake.calls[0][1]["query"], fake.calls[1][1]["query"])
+        self.assertIn("price >= 3.5", fake.calls[1][1]["query"])
+        self.assertEqual(standard["data"]["results"], {"price": [3.5, 9.0]})
+        self.assertEqual(reversed_order["data"]["results"], {"price": [3.5, 9.0]})
+
+    def test_string_parameter_containing_float_is_not_mangled(self):
+        ctx = _discodata_provider(
+            path="/site/str-float-provider", parameters=["floating_rate"]
+        )
+        fake = FakeDiscodata(rows=[{"floating_rate": "1.5"}, {"floating_rate": "2.5"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(ctx, _get_request({"floating_rate": "1.5"}))
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("floating_rate = '1.5'", fake.calls[0][1]["query"])
+        self.assertEqual(resp["data"]["results"], {"floating_rate": ["1.5"]})
+        self.assertEqual(resp["payload"]["form"]["floating_rate"], "1.5")
+
+    def test_numeric_parameter_containing_float_filters_with_operator(self):
+        ctx = _discodata_provider(
+            path="/site/num-float-provider", parameters=["floating_rate"]
+        )
+        fake = FakeDiscodata(
+            rows=[
+                {"floating_rate": 0.5},
+                {"floating_rate": 1.5},
+                {"floating_rate": 2.5},
+            ]
+        )
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(
+                ctx,
+                _post_request(body={"form": {"floating_rate[gte]:float": "1.5"}}),
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("floating_rate >= 1.5", fake.calls[0][1]["query"])
+        self.assertEqual(resp["data"]["results"], {"floating_rate": [1.5, 2.5]})
+        self.assertEqual(resp["payload"]["form"]["floating_rate[gte]:float"], "1.5")
+
+
+class TestDiscodataAllowList(ConnectorDataSeamBase):
+    """Verify Discodata request allow list across URL form, body form and data_query."""
+
+    def test_junk_query_params_share_cache_entry_and_are_not_echoed(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            bare = connector_data_response(ctx, _get_request())
+            junk = connector_data_response(
+                ctx,
+                _get_request(
+                    {
+                        "cachebust": "123",
+                        "utm_source": "newsletter",
+                        "fbclid": "abc",
+                    }
+                ),
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(junk["data"], bare["data"])
+        self.assertEqual(junk["payload"]["form"], {"db_version": "latest"})
+
+    def test_mixed_declared_and_junk_params_share_cache_entry(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            declared = connector_data_response(ctx, _get_request({"country": "DE"}))
+            mixed = connector_data_response(
+                ctx,
+                _get_request(
+                    {
+                        "country": "DE",
+                        "cachebust": "99",
+                        "utm_medium": "email",
+                    }
+                ),
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("country = 'DE'", fake.calls[0][1]["query"])
+        self.assertEqual(mixed["data"], declared["data"])
+        self.assertEqual(
+            mixed["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
+
+    def test_extra_conditions_dropped_from_sql_echo_and_cache_key(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+        cond = [{"eq": ["status", {"literal": "active"}]}]
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            clean = connector_data_response(
+                ctx, _post_request(body={"form": {"country": "DE"}})
+            )
+            with_extra = connector_data_response(
+                ctx,
+                _post_request(
+                    body={"form": {"country": "DE", "extra_conditions": cond}}
+                ),
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertNotIn("status", fake.calls[0][1]["query"])
+        self.assertNotIn("active", fake.calls[0][1]["query"])
+        self.assertEqual(with_extra["data"], clean["data"])
+        self.assertNotIn("extra_conditions", with_extra["payload"]["form"])
+
+    def test_db_version_without_placeholder_is_dropped(self):
+        ctx = _discodata_provider(
+            sql_query="SELECT * FROM tbl",
+            parameters=["country"],
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            bare = connector_data_response(ctx, _get_request({"country": "DE"}))
+            with_version = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": "v99"})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(with_version["data"], bare["data"])
+        self.assertEqual(
+            bare["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
+        self.assertEqual(
+            with_version["payload"]["form"], {"country": "DE", "db_version": "v99"}
+        )
+
+    def test_request_body_data_query_undeclared_row_dropped_from_sql_echo_and_key(
+        self,
+    ):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+        junk_row = {
+            "i": "junk",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "1",
+        }
+        country_row = {
+            "i": "country",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "DE",
+        }
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            bare = connector_data_response(ctx, _get_request())
+            junk_only = connector_data_response(
+                ctx, _post_request(body={"data_query": [junk_row]})
+            )
+            mixed = connector_data_response(
+                ctx, _post_request(body={"data_query": [country_row, junk_row]})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(junk_only["data"], bare["data"])
+        self.assertEqual(junk_only["payload"]["data_query"], [])
+        self.assertIn("country = 'DE'", fake.calls[1][1]["query"])
+        self.assertEqual(mixed["payload"]["data_query"], [country_row])
+
+    def test_required_parameter_passes_with_junk_params(self):
+        ctx = _discodata_provider(
+            path="/site/strict",
+            parameters=["country"],
+            required_parameters=["country"],
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(
+                ctx, _get_request({"country": "DE", "cachebust": "1"})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(resp["data"]["results"], {"country": ["DE"]})
+        self.assertNotIn("cachebust", resp["payload"]["form"])
+
+    def test_required_parameter_fails_when_supplied_only_by_undeclared_body_row(self):
+        ctx = _discodata_provider(
+            path="/site/strict-empty",
+            parameters=[],
+            required_parameters=["country"],
+        )
+        undeclared_row = {
+            "i": "country",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "DE",
+        }
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(
+                ctx, _post_request(body={"data_query": [undeclared_row]})
+            )
+
+        self.assertEqual(len(fake.calls), 0)
+        self.assertEqual(resp["data"]["results"], {})
+        self.assertEqual(resp["payload"]["data_query"], [])
+
+    def test_undeclared_result_column_is_dropped_and_cannot_poison_cache(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(
+            rows=[
+                {"country": "DE", "region": "North"},
+                {"country": "DE", "region": "South"},
+            ]
+        )
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            with_undeclared = connector_data_response(
+                ctx, _get_request({"region": "North"})
+            )
+            bare = connector_data_response(ctx, _get_request())
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(
+            with_undeclared["data"]["results"],
+            {"country": ["DE", "DE"], "region": ["North", "South"]},
+        )
+        self.assertEqual(bare["data"]["results"], with_undeclared["data"]["results"])
+        self.assertNotIn("region", with_undeclared["payload"]["form"])
+
+    def test_empty_parameters_provider_ignores_filters_and_shares_cache(self):
+        ctx = _discodata_provider(parameters=[])
+        fake = FakeDiscodata(rows=[{"country": "DE"}, {"country": "FR"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            filtered = connector_data_response(ctx, _get_request({"country": "DE"}))
+            bare = connector_data_response(ctx, _get_request())
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertNotIn("WHERE", fake.calls[0][1]["query"])
+        self.assertEqual(filtered["data"]["results"], {"country": ["DE", "FR"]})
+        self.assertEqual(bare["data"]["results"], {"country": ["DE", "FR"]})
+        self.assertEqual(filtered["payload"]["form"], {"db_version": "latest"})
+
+    def test_virtual_discodata_provider_drops_junk_params(self):
+        parent = ProviderContext(path="/site/parent")
+        ctx = _discodata_provider(
+            path="/site/parent/DE",
+            parameters=["country"],
+            is_virtual=True,
+            parent=parent,
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            first = connector_data_response(ctx, _get_request({"country": "DE"}))
+            second = connector_data_response(
+                ctx, _get_request({"country": "DE", "utm_campaign": "spring"})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(second["data"], first["data"])
+        self.assertNotIn("utm_campaign", second["payload"]["form"])
+
+    def test_non_string_db_version_is_dropped_and_defaults_to_latest(self):
+        ctx = _discodata_provider(
+            path="/site/db-ver-list",
+            sql_query="SELECT * FROM db.DB_VERSION.tbl",
+            parameters=["country"],
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake), self.assertLogs(
+            "eea.api.dataconnector.payload", level="DEBUG"
+        ) as logs:
+            repeated = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": ["a", "b"]})
+            )
+            bare = connector_data_response(ctx, _get_request({"country": "DE"}))
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("db.latest.tbl", fake.calls[0][1]["query"])
+        self.assertEqual(repeated["data"]["results"], {"country": ["DE"]})
+        self.assertEqual(bare["data"], repeated["data"])
+        self.assertEqual(
+            repeated["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
+        warns = [r for r in logs.records if r.levelno >= logging.WARNING]
+        debugs = "\n".join(
+            r.getMessage() for r in logs.records if r.levelno == logging.DEBUG
+        )
+        self.assertEqual(warns, [])
+        self.assertIn("db_version", debugs)
+
+    def test_invalid_db_version_tokens_are_dropped_and_default_to_latest(self):
+        bad_values = (
+            "v1.tbl WHERE 1=1--",
+            "x' OR 1=1--",
+            "v1 UNION SELECT 1",
+            "other.secret",
+            "a-b",
+            "v2\n",
+            "v2;",
+            "/*x*/v2",
+        )
+        for idx, bad in enumerate(bad_values):
+            with self.subTest(db_version=bad):
+                ctx = _discodata_provider(
+                    path=f"/site/db-ver-invalid-{idx}",
+                    sql_query="SELECT * FROM db.DB_VERSION.tbl WHERE active = 1",
+                    parameters=["country"],
+                )
+                fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+                with patch(ADAPTER_POST, side_effect=fake):
+                    rejected = connector_data_response(
+                        ctx, _get_request({"country": "DE", "db_version": bad})
+                    )
+                    bare = connector_data_response(ctx, _get_request({"country": "DE"}))
+
+                self.assertEqual(len(fake.calls), 1)
+                upstream_sql = fake.calls[0][1]["query"]
+                self.assertIn("db.latest.tbl", upstream_sql)
+                self.assertIn("active = 1", upstream_sql)
+                self.assertEqual(
+                    rejected["payload"]["form"],
+                    {"country": "DE", "db_version": "latest"},
+                )
+                self.assertEqual(bare["data"], rejected["data"])
+
+    def test_valid_db_version_tokens_reach_upstream_sql(self):
+        ctx = _discodata_provider(
+            path="/site/db-ver-valid",
+            sql_query="SELECT * FROM db.DB_VERSION.tbl WHERE active = 1",
+            parameters=["country"],
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            v2_resp = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": "v2"})
+            )
+            latest_resp = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": "latest"})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("db.v2.tbl", fake.calls[0][1]["query"])
+        self.assertIn("active = 1", fake.calls[0][1]["query"])
+        self.assertIn("db.latest.tbl", fake.calls[1][1]["query"])
+        self.assertIn("active = 1", fake.calls[1][1]["query"])
+        self.assertEqual(v2_resp["payload"]["form"]["db_version"], "v2")
+        self.assertEqual(latest_resp["payload"]["form"]["db_version"], "latest")
+
+    def test_discodata_body_data_query_replaces_stored_and_disallowed_falls_back(self):
+        stored = [
+            {
+                "i": "country",
+                "o": "eea.api.dataconnector.queryparser._equal",
+                "v": "DE",
+            }
+        ]
+        year_row = {
+            "i": "year",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "2024",
+        }
+        bad_row = {
+            "i": "secret",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "X",
+        }
+        ctx = _discodata_provider(
+            path="/site/discodata-replace-stored",
+            parameters=["country", "year"],
+            data_query=stored,
+        )
+        fake = FakeDiscodata(rows=[{"country": "FR", "year": "2024"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            replaced = connector_data_response(
+                ctx, _post_request(body={"data_query": [year_row]})
+            )
+            fallback = connector_data_response(
+                ctx, _post_request(body={"data_query": [bad_row]})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        replaced_sql = fake.calls[0][1]["query"]
+        self.assertIn("year = '2024'", replaced_sql)
+        self.assertNotIn("country = 'DE'", replaced_sql)
+        self.assertEqual(replaced["payload"]["data_query"], [year_row])
+
+        fallback_sql = fake.calls[1][1]["query"]
+        self.assertIn("country = 'DE'", fallback_sql)
+        self.assertNotIn("secret", fallback_sql)
+        self.assertEqual(fallback["payload"]["data_query"], stored)
+
+
+class TestFileCsvAllowList(ConnectorDataSeamBase):
+    """Verify File/CSV request allow list derived from CSV header columns."""
+
+    def test_file_junk_db_version_and_extra_conditions_dropped_and_share_cache(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\n")
+
+        first = connector_data_response(ctx, _get_request({"country": "DE"}))
+        # Mutate blob without changing revision to observe cache reuse externally.
+        ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        second = connector_data_response(
+            ctx,
+            _get_request(
+                {
+                    "country": "DE",
+                    "cachebust": "1",
+                    "utm_source": "x",
+                    "db_version": "v2",
+                    "extra_conditions": "bad",
+                }
+            ),
+        )
+
+        self.assertEqual(first["data"]["results"], {"country": ["DE"], "value": ["10"]})
+        self.assertEqual(second["data"], first["data"])
+        self.assertEqual(
+            second["payload"]["form"], {"country": "DE", "db_version": "v2"}
+        )
+
+    def test_file_undeclared_body_data_query_row_dropped_from_echo_and_key(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\n")
+        junk_row = {
+            "i": "junk",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "1",
+        }
+        country_row = {
+            "i": "country",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "DE",
+        }
+
+        bare = connector_data_response(ctx, _get_request())
+        ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        junk_only = connector_data_response(
+            ctx, _post_request(body={"data_query": [junk_row]})
+        )
+
+        self.assertEqual(
+            bare["data"]["results"], {"country": ["DE", "FR"], "value": ["10", "20"]}
+        )
+        self.assertEqual(junk_only["data"], bare["data"])
+        self.assertEqual(junk_only["payload"]["data_query"], [])
+
+        mixed_ctx = _file_provider(
+            b"country,value\nDE,10\nFR,20\n", path="/site/file-mixed"
+        )
+        mixed = connector_data_response(
+            mixed_ctx, _post_request(body={"data_query": [country_row, junk_row]})
+        )
+
+        self.assertEqual(mixed["data"]["results"], {"country": ["DE"], "value": ["10"]})
+        self.assertEqual(mixed["payload"]["data_query"], [country_row])
+
+    def test_file_semicolon_delimiter_headers_recognised_and_filter(self):
+        ctx = _file_provider(b"country;value\nDE;10\nFR;20\n", path="/site/file-semi")
+
+        de_resp = connector_data_response(
+            ctx, _get_request({"country": "DE", "cachebust": "1"})
+        )
+        fr_resp = connector_data_response(ctx, _get_request({"country": "FR"}))
+
+        self.assertEqual(
+            de_resp["data"]["results"], {"country": ["DE"], "value": ["10"]}
+        )
+        self.assertEqual(
+            de_resp["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
+        self.assertEqual(
+            fr_resp["data"]["results"], {"country": ["FR"], "value": ["20"]}
+        )
+        self.assertEqual(
+            fr_resp["payload"]["form"], {"country": "FR", "db_version": "latest"}
+        )
+
+    def test_file_utf8_bom_header_recognised_and_filters(self):
+        ctx = _file_provider(
+            b"\xef\xbb\xbfcountry;value\nDE;10\nFR;20\n", path="/site/file-bom"
+        )
+
+        resp = connector_data_response(
+            ctx, _get_request({"country": "DE", "utm_campaign": "test"})
+        )
+
+        self.assertEqual(resp["data"]["results"], {"country": ["DE"], "value": ["10"]})
+        self.assertEqual(
+            resp["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
+
+    def test_file_header_cache_refreshes_when_content_revision_changes(self):
+        ctx = _file_provider(
+            b"country,value\nDE,10\nFR,20\n",
+            path="/site/file-rev",
+            modified="2026-12-01T00:00:00Z",
+        )
+
+        first = connector_data_response(ctx, _get_request({"country": "DE"}))
+        ctx.file.data = b"region;amount\nNorth;5\nSouth;9\n"
+        ctx.modified = lambda: "2026-12-02T00:00:00Z"
+        second = connector_data_response(
+            ctx, _get_request({"region": "North", "country": "DE"})
+        )
+
+        self.assertEqual(first["data"]["results"], {"country": ["DE"], "value": ["10"]})
+        self.assertEqual(
+            second["data"]["results"], {"region": ["North"], "amount": ["5"]}
+        )
+        self.assertEqual(
+            second["payload"]["form"], {"region": "North", "db_version": "latest"}
+        )
+
+    def test_file_provider_without_file_drops_filter_params(self):
+        ctx = _file_provider(b"", path="/site/file-empty")
+        ctx.file = None
+
+        resp = connector_data_response(
+            ctx, _get_request({"country": "DE", "cachebust": "1"})
+        )
+
+        self.assertEqual(resp["data"]["results"], {})
+        self.assertEqual(resp["payload"]["form"], {"db_version": "latest"})
+
+    def test_file_skips_blank_csv_lines(self):
+        ctx = _file_provider(
+            b"country,value\nDE,10\n\nFR,20\n\n", path="/site/file-blanks"
+        )
+
+        bare = connector_data_response(ctx, _get_request())
+        filtered = connector_data_response(ctx, _get_request({"country": "FR"}))
+
+        self.assertEqual(
+            bare["data"]["results"], {"country": ["DE", "FR"], "value": ["10", "20"]}
+        )
+        self.assertEqual(
+            filtered["data"]["results"], {"country": ["FR"], "value": ["20"]}
+        )
+        self.assertEqual(
+            filtered["payload"]["form"], {"country": "FR", "db_version": "latest"}
+        )
+
+    def test_file_skips_leading_blank_line_before_header(self):
+        ctx = _file_provider(
+            b"\ncountry,value\nDE,10\nFR,20\n", path="/site/file-leading-blank"
+        )
+
+        filtered = connector_data_response(ctx, _get_request({"country": "FR"}))
+
+        self.assertEqual(
+            filtered["data"]["results"], {"country": ["FR"], "value": ["20"]}
+        )
+        self.assertEqual(
+            filtered["payload"]["form"], {"country": "FR", "db_version": "latest"}
+        )
+
+    def test_file_body_data_query_replaces_stored_and_disallowed_falls_back(self):
+        stored = [
+            {
+                "i": "country",
+                "o": "eea.api.dataconnector.queryparser._equal",
+                "v": "DE",
+            }
+        ]
+        year_row = {
+            "i": "year",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "2024",
+        }
+        bad_row = {
+            "i": "secret",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "X",
+        }
+        ctx = _file_provider(
+            b"country,year\nDE,2023\nFR,2024\n",
+            path="/site/file-replace-stored",
+            data_query=stored,
+        )
+
+        replaced = connector_data_response(
+            ctx, _post_request(body={"data_query": [year_row]})
+        )
+        fallback = connector_data_response(
+            ctx, _post_request(body={"data_query": [bad_row]})
+        )
+
+        self.assertEqual(
+            replaced["data"]["results"], {"country": ["FR"], "year": ["2024"]}
+        )
+        self.assertEqual(replaced["payload"]["data_query"], [year_row])
+        self.assertEqual(
+            fallback["data"]["results"], {"country": ["DE"], "year": ["2023"]}
+        )
+        self.assertEqual(fallback["payload"]["data_query"], stored)
+
+
+class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
+    """Verify merged pagination and positive-int normalization."""
+
+    def test_file_paginates_from_url_and_merged_form(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\nES,30\n")
+
+        url_paged = connector_data_response(
+            ctx, _get_request({"p": "2", "nrOfHits": "1"})
+        )
+        merged_paged = connector_data_response(
+            ctx,
+            _post_request(form={"p": "3"}, body={"form": {"nrOfHits": 1}}),
+        )
+
+        self.assertEqual(
+            url_paged["data"]["results"], {"country": ["FR"], "value": ["20"]}
+        )
+        self.assertEqual(
+            url_paged["payload"]["form"],
+            {"p": "2", "nrOfHits": "1", "db_version": "latest"},
+        )
+        self.assertEqual(
+            merged_paged["data"]["results"], {"country": ["ES"], "value": ["30"]}
+        )
+        self.assertEqual(
+            merged_paged["payload"]["form"],
+            {"p": "3", "nrOfHits": 1, "db_version": "latest"},
+        )
+
+    def test_file_paging_keys_do_not_filter_matching_csv_column(self):
+        ctx = _file_provider(b"p,value\nA,10\nB,20\nC,30\n", path="/site/file-col-p")
+
+        resp = connector_data_response(ctx, _get_request({"p": "1", "nrOfHits": "2"}))
+
+        self.assertEqual(
+            resp["data"]["results"], {"p": ["A", "B"], "value": ["10", "20"]}
+        )
+        self.assertEqual(
+            resp["payload"]["form"],
+            {"p": "1", "nrOfHits": "2", "db_version": "latest"},
+        )
+
+    def test_file_string_and_int_paging_share_cache_entry(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\nES,30\n")
+
+        first = connector_data_response(ctx, _get_request({"p": "2", "nrOfHits": "1"}))
+        ctx.file.data = b"country,value\nDE,10\nFR,999\nES,30\n"
+        second = connector_data_response(
+            ctx, _post_request(body={"form": {"p": 2, "nrOfHits": 1}})
+        )
+
+        self.assertEqual(first["data"]["results"], {"country": ["FR"], "value": ["20"]})
+        self.assertEqual(second["data"], first["data"])
+        self.assertEqual(
+            second["payload"]["form"], {"p": 2, "nrOfHits": 1, "db_version": "latest"}
+        )
+
+    def test_file_invalid_paging_is_ignored_without_error_and_shares_bare_cache(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\n")
+
+        bare = connector_data_response(ctx, _get_request())
+        ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        invalid_requests = [
+            _get_request({"p": "abc"}),
+            _get_request({"p": "0"}),
+            _get_request({"p": "-1"}),
+            _post_request(body={"form": {"p": "abc", "nrOfHits": 0}}),
+            _post_request(body={"form": {"p": 0}}),
+            _post_request(body={"form": {"p": -1}}),
+        ]
+
+        for req in invalid_requests:
+            resp = connector_data_response(ctx, req)
+            self.assertEqual(resp["data"], bare["data"])
+            self.assertEqual(resp["payload"]["form"], {"db_version": "latest"})
+
+    def test_discodata_string_and_int_paging_share_cache_entry(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            get_resp = connector_data_response(
+                ctx, _get_request({"country": "DE", "p": "10", "nrOfHits": "25"})
+            )
+            post_resp = connector_data_response(
+                ctx,
+                _post_request(
+                    body={"form": {"country": "DE", "p": 10, "nrOfHits": 25}}
+                ),
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.calls[0][1]["p"], 10)
+        self.assertEqual(fake.calls[0][1]["nrOfHits"], 25)
+        self.assertEqual(get_resp["data"], post_resp["data"])
+        self.assertEqual(
+            get_resp["payload"]["form"],
+            {
+                "country": "DE",
+                "p": "10",
+                "nrOfHits": "25",
+                "db_version": "latest",
+            },
+        )
+        self.assertEqual(
+            post_resp["payload"]["form"],
+            {"country": "DE", "p": 10, "nrOfHits": 25, "db_version": "latest"},
+        )
+
+    def test_discodata_invalid_paging_is_ignored_and_shares_bare_cache(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            bare = connector_data_response(ctx, _get_request({"country": "DE"}))
+            for req in (
+                _get_request({"country": "DE", "p": "abc"}),
+                _get_request({"country": "DE", "p": "0"}),
+                _get_request({"country": "DE", "p": "-1"}),
+                _post_request(body={"form": {"country": "DE", "p": 0, "nrOfHits": -5}}),
+            ):
+                resp = connector_data_response(ctx, req)
+                self.assertEqual(resp["data"], bare["data"])
+                self.assertEqual(
+                    resp["payload"]["form"],
+                    {"country": "DE", "db_version": "latest"},
+                )
+
+        self.assertEqual(len(fake.calls), 1)
+
+        first_invalid_ctx = _discodata_provider(
+            path="/site/invalid-paging-first", parameters=["country"]
+        )
+        first_fake = FakeDiscodata(rows=[{"country": "DE"}])
+        with patch(ADAPTER_POST, side_effect=first_fake):
+            connector_data_response(
+                first_invalid_ctx,
+                _get_request({"country": "DE", "p": "abc", "nrOfHits": "0"}),
+            )
+
+        self.assertEqual(len(first_fake.calls), 1)
+        self.assertNotIn("p", first_fake.calls[0][1])
+        self.assertNotIn("nrOfHits", first_fake.calls[0][1])
+
+    def test_discodata_non_canonical_paging_strings_dropped_and_share_bare_cache(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            bare = connector_data_response(ctx, _get_request({"country": "DE"}))
+            for raw in ("1_0", " 10", "+10", "\u0661\u0660"):
+                for key in ("p", "nrOfHits"):
+                    resp = connector_data_response(
+                        ctx, _get_request({"country": "DE", key: raw})
+                    )
+                    self.assertEqual(resp["data"], bare["data"])
+                    self.assertEqual(
+                        resp["payload"]["form"],
+                        {"country": "DE", "db_version": "latest"},
+                    )
+
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_discodata_string_paging_is_sent_upstream_as_int(self):
+        ctx = _discodata_provider(path="/site/paging-str-10", parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(
+                ctx, _get_request({"country": "DE", "p": "10"})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.calls[0][1]["p"], 10)
+        self.assertIs(type(fake.calls[0][1]["p"]), int)
+        self.assertEqual(
+            resp["payload"]["form"],
+            {"country": "DE", "p": "10", "db_version": "latest"},
+        )
+
+    def test_boolean_paging_in_post_body_is_dropped_and_shares_bare_cache(self):
+        disco_ctx = _discodata_provider(
+            path="/site/paging-bool-disco", parameters=["country"]
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            bare = connector_data_response(disco_ctx, _get_request({"country": "DE"}))
+            for body_form in (
+                {"country": "DE", "p": True, "nrOfHits": False},
+                {"country": "DE", "p": False, "nrOfHits": True},
+            ):
+                resp = connector_data_response(
+                    disco_ctx, _post_request(body={"form": body_form})
+                )
+                self.assertEqual(resp["data"], bare["data"])
+                self.assertEqual(
+                    resp["payload"]["form"],
+                    {"country": "DE", "db_version": "latest"},
+                )
+
+        self.assertEqual(len(fake.calls), 1)
+
+        file_ctx = _file_provider(
+            b"country,value\nDE,10\nFR,20\n", path="/site/paging-bool-file"
+        )
+        file_bare = connector_data_response(file_ctx, _get_request())
+        file_ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        for body_form in (
+            {"p": True, "nrOfHits": True},
+            {"p": False, "nrOfHits": False},
+        ):
+            resp = connector_data_response(
+                file_ctx, _post_request(body={"form": body_form})
+            )
+            self.assertEqual(resp["data"], file_bare["data"])
+            self.assertEqual(resp["payload"]["form"], {"db_version": "latest"})
+
+    def test_zero_padded_paging_normalises_to_int_and_shares_cache(self):
+        disco_ctx = _discodata_provider(
+            path="/site/paging-zero-pad-disco", parameters=["country"]
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            first = connector_data_response(
+                disco_ctx,
+                _get_request({"country": "DE", "p": "01", "nrOfHits": "02"}),
+            )
+            second = connector_data_response(
+                disco_ctx,
+                _get_request({"country": "DE", "p": "1", "nrOfHits": "2"}),
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.calls[0][1]["p"], 1)
+        self.assertIs(type(fake.calls[0][1]["p"]), int)
+        self.assertEqual(fake.calls[0][1]["nrOfHits"], 2)
+        self.assertEqual(first["data"], second["data"])
+
+        file_ctx = _file_provider(
+            b"country,value\nDE,10\nFR,20\nES,30\n",
+            path="/site/paging-zero-pad-file",
+        )
+        file_first = connector_data_response(
+            file_ctx, _get_request({"p": "01", "nrOfHits": "2"})
+        )
+        self.assertEqual(
+            file_first["data"]["results"],
+            {"country": ["DE", "FR"], "value": ["10", "20"]},
+        )
+        file_ctx.file.data = b"country,value\nDE,999\nFR,20\nES,30\n"
+        file_second = connector_data_response(
+            file_ctx, _get_request({"p": "1", "nrOfHits": "2"})
+        )
+        self.assertEqual(file_second["data"], file_first["data"])
+
+
+class TestCacheIdentitySeparation(ConnectorDataSeamBase):
+    """Verify normalised cache identity stays separate from verbatim echoed payload."""
+
+    def test_get_and_post_with_same_allowed_content_share_cache_entry(self):
+        ctx = _discodata_provider(parameters=["country", "year"])
+        fake = FakeDiscodata(rows=[{"country": "DE", "year": "2024"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            get_resp = connector_data_response(
+                ctx, _get_request({"country": "DE", "year": "2024"})
+            )
+            post_resp = connector_data_response(
+                ctx, _post_request(body={"form": {"year": "2024", "country": "DE"}})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(get_resp["data"], post_resp["data"])
+        self.assertEqual(
+            post_resp["payload"]["form"],
+            {"year": "2024", "country": "DE", "db_version": "latest"},
+        )
+
+        file_ctx = _file_provider(b"country,value\nDE,10\nFR,20\n")
+        file_get = connector_data_response(file_ctx, _get_request({"country": "DE"}))
+        file_ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        file_post = connector_data_response(
+            file_ctx, _post_request(body={"form": {"country": "DE"}})
+        )
+
+        self.assertEqual(
+            file_get["data"]["results"], {"country": ["DE"], "value": ["10"]}
+        )
+        self.assertEqual(file_post["data"], file_get["data"])
+
+    def test_in_list_in_two_orders_shares_cache_and_keeps_sql_and_echo_verbatim(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}, {"country": "FR"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            post_first = connector_data_response(
+                ctx, _post_request(body={"form": {"country[in]": ["FR", "DE"]}})
+            )
+            post_second = connector_data_response(
+                ctx, _post_request(body={"form": {"country[in]": ["DE", "FR"]}})
+            )
+            get_first = connector_data_response(
+                ctx, _get_request({"country[in]": "FR,DE"})
+            )
+            get_second = connector_data_response(
+                ctx, _get_request({"country[in]": "DE,FR"})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("country IN ('FR', 'DE')", fake.calls[0][1]["query"])
+        self.assertEqual(
+            post_first["payload"]["form"],
+            {"country[in]": ["FR", "DE"], "db_version": "latest"},
+        )
+        self.assertEqual(
+            post_second["payload"]["form"],
+            {"country[in]": ["DE", "FR"], "db_version": "latest"},
+        )
+        self.assertEqual(
+            get_first["payload"]["form"],
+            {"country[in]": "FR,DE", "db_version": "latest"},
+        )
+        self.assertEqual(
+            get_second["payload"]["form"],
+            {"country[in]": "DE,FR", "db_version": "latest"},
+        )
+        self.assertEqual(post_second["data"], post_first["data"])
+        self.assertEqual(get_second["data"], post_first["data"])
+
+    def test_data_query_row_order_normalised_while_row_values_keep_order(self):
+        ctx = _discodata_provider(parameters=["country", "year"])
+        fake = FakeDiscodata(rows=[{"country": "DE", "year": "2024"}])
+        row_a = {
+            "i": "country",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "DE",
+        }
+        row_b = {
+            "i": "year",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "2024",
+        }
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            first = connector_data_response(
+                ctx, _post_request(body={"data_query": [row_b, row_a]})
+            )
+            second = connector_data_response(
+                ctx, _post_request(body={"data_query": [row_a, row_b]})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(first["payload"]["data_query"], [row_b, row_a])
+        self.assertEqual(second["payload"]["data_query"], [row_a, row_b])
+        self.assertEqual(second["data"], first["data"])
+
+        list_ctx = _discodata_provider(path="/site/dq-list", parameters=["country"])
+        list_fake = FakeDiscodata(rows=[{"country": "DE"}, {"country": "FR"}])
+        with patch(ADAPTER_POST, side_effect=list_fake):
+            list_first = connector_data_response(
+                list_ctx,
+                _post_request(
+                    body={
+                        "data_query": [
+                            {
+                                "i": "country",
+                                "o": "eea.api.dataconnector.queryparser._contains",
+                                "v": ["FR", "DE"],
+                            }
+                        ]
+                    }
+                ),
+            )
+            list_second = connector_data_response(
+                list_ctx,
+                _post_request(
+                    body={
+                        "data_query": [
+                            {
+                                "i": "country",
+                                "o": "eea.api.dataconnector.queryparser._contains",
+                                "v": ["DE", "FR"],
+                            }
+                        ]
+                    }
+                ),
+            )
+
+        self.assertEqual(len(list_fake.calls), 2)
+        self.assertEqual(list_first["payload"]["data_query"][0]["v"], ["FR", "DE"])
+        self.assertEqual(list_second["payload"]["data_query"][0]["v"], ["DE", "FR"])
+
+    def test_non_set_operator_list_keeps_order_in_cache_key(self):
+        ctx = _discodata_provider(path="/site/non-set-list", parameters=["year"])
+        fake = FakeDiscodata(rows=[])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            first = connector_data_response(
+                ctx, _post_request(body={"form": {"year[gte]": [2020, 2024]}})
+            )
+            second = connector_data_response(
+                ctx, _post_request(body={"form": {"year[gte]": [2024, 2020]}})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(
+            first["payload"]["form"],
+            {"year[gte]": [2020, 2024], "db_version": "latest"},
+        )
+        self.assertEqual(
+            second["payload"]["form"],
+            {"year[gte]": [2024, 2020], "db_version": "latest"},
+        )
+
+    def test_mixed_type_list_values_sort_by_json_repr_without_error(self):
+        ctx = _discodata_provider(parameters=["code"])
+        fake = FakeDiscodata(rows=[{"code": "b"}, {"code": 1}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            first = connector_data_response(
+                ctx, _post_request(body={"form": {"code": ["b", 1]}})
+            )
+            second = connector_data_response(
+                ctx, _post_request(body={"form": {"code": [1, "b"]}})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(
+            first["payload"]["form"], {"code": ["b", 1], "db_version": "latest"}
+        )
+        self.assertEqual(
+            second["payload"]["form"], {"code": [1, "b"], "db_version": "latest"}
+        )
+        self.assertEqual(second["data"], first["data"])
+
+    def test_whitespace_empty_and_filter_types_are_not_normalised(self):
+        ws_ctx = _discodata_provider(path="/site/ws", parameters=["country"])
+        ws_fake = FakeDiscodata(rows=[{"country": "DE"}])
+        with patch(ADAPTER_POST, side_effect=ws_fake):
+            connector_data_response(ws_ctx, _get_request({"country": "DE"}))
+            connector_data_response(ws_ctx, _get_request({"country": " DE "}))
+
+        self.assertEqual(len(ws_fake.calls), 2)
+        self.assertIn("country = 'DE'", ws_fake.calls[0][1]["query"])
+        self.assertIn("country = ' DE '", ws_fake.calls[1][1]["query"])
+
+        empty_ctx = _discodata_provider(path="/site/empty-val", parameters=["country"])
+        empty_fake = FakeDiscodata(rows=[{"country": "DE"}])
+        with patch(ADAPTER_POST, side_effect=empty_fake):
+            connector_data_response(empty_ctx, _get_request())
+            connector_data_response(empty_ctx, _get_request({"country": ""}))
+
+        self.assertEqual(len(empty_fake.calls), 2)
+        self.assertNotIn("WHERE", empty_fake.calls[0][1]["query"])
+        self.assertIn("country = ''", empty_fake.calls[1][1]["query"])
+
+        type_ctx = _discodata_provider(path="/site/val-type", parameters=["year"])
+        type_fake = FakeDiscodata(rows=[{"year": "2024"}, {"year": 2024}])
+        with patch(ADAPTER_POST, side_effect=type_fake):
+            connector_data_response(
+                type_ctx, _post_request(body={"form": {"year": "2024"}})
+            )
+            connector_data_response(
+                type_ctx, _post_request(body={"form": {"year": 2024}})
+            )
+
+        self.assertEqual(len(type_fake.calls), 2)
+        self.assertIn("year = '2024'", type_fake.calls[0][1]["query"])
+        self.assertIn("year = 2024", type_fake.calls[1][1]["query"])
+
+
+class TestDroppedNameLogging(ConnectorDataSeamBase):
+    """Verify WARN on result-column drops and DEBUG on other drops."""
+
+    def test_warns_once_per_provider_and_name_when_dropped_filter_matches_column(
+        self,
+    ):
+        ctx_a = _discodata_provider(path="/site/provider-a", parameters=["country"])
+        ctx_b = _discodata_provider(path="/site/provider-b", parameters=["country"])
+        fake = FakeDiscodata(
+            rows=[
+                {"country": "DE", "region": "North"},
+                {"country": "DE", "region": "South"},
+            ]
+        )
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            with self.assertLogs(
+                "eea.api.dataconnector.payload", level="DEBUG"
+            ) as logs_a:
+                connector_data_response(ctx_a, _get_request({"region": "North"}))
+                connector_data_response(ctx_a, _get_request({"region": "South"}))
+            with self.assertLogs(
+                "eea.api.dataconnector.payload", level="DEBUG"
+            ) as logs_b:
+                connector_data_response(ctx_b, _get_request({"region": "North"}))
+
+        warns_a = [r for r in logs_a.records if r.levelno == logging.WARNING]
+        warns_b = [r for r in logs_b.records if r.levelno == logging.WARNING]
+        self.assertEqual(len(warns_a), 1)
+        self.assertEqual(
+            warns_a[0].getMessage(),
+            "connector-data dropped undeclared filter region "
+            "matching a result column on /site/provider-a",
+        )
+        self.assertEqual(len(warns_b), 1)
+        self.assertEqual(
+            warns_b[0].getMessage(),
+            "connector-data dropped undeclared filter region "
+            "matching a result column on /site/provider-b",
+        )
+
+    def test_warns_even_on_cache_hit_when_bare_request_populated_cache(self):
+        ctx = _discodata_provider(path="/site/cached-warn", parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE", "region": "North"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            connector_data_response(ctx, _get_request())
+            with self.assertLogs(
+                "eea.api.dataconnector.payload", level="WARNING"
+            ) as logs:
+                connector_data_response(ctx, _get_request({"region": "North"}))
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(
+            logs.records[0].getMessage(),
+            "connector-data dropped undeclared filter region "
+            "matching a result column on /site/cached-warn",
+        )
+
+    def test_empty_parameters_provider_warns_when_dropped_name_matches_column(self):
+        ctx = _discodata_provider(path="/site/empty-warn", parameters=[])
+        fake = FakeDiscodata(rows=[{"country": "DE"}, {"country": "FR"}])
+
+        with patch(ADAPTER_POST, side_effect=fake), self.assertLogs(
+            "eea.api.dataconnector.payload", level="WARNING"
+        ) as logs:
+            connector_data_response(ctx, _get_request({"country": "DE"}))
+
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(
+            logs.records[0].getMessage(),
+            "connector-data dropped undeclared filter country "
+            "matching a result column on /site/empty-warn",
+        )
+
+    def test_dropped_body_data_query_row_matching_column_warns_and_junk_logs_debug(
+        self,
+    ):
+        ctx = _discodata_provider(path="/site/dq-warn", parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE", "region": "North"}])
+        rows = [
+            {
+                "i": "region",
+                "o": "eea.api.dataconnector.queryparser._equal",
+                "v": "North",
+            },
+            {
+                "i": "junk",
+                "o": "eea.api.dataconnector.queryparser._equal",
+                "v": "1",
+            },
+        ]
+
+        with patch(ADAPTER_POST, side_effect=fake), self.assertLogs(
+            "eea.api.dataconnector.payload", level="DEBUG"
+        ) as logs:
+            connector_data_response(ctx, _post_request(body={"data_query": rows}))
+
+        warns = [r for r in logs.records if r.levelno == logging.WARNING]
+        debugs = [r for r in logs.records if r.levelno == logging.DEBUG]
+        self.assertEqual(len(warns), 1)
+        self.assertEqual(
+            warns[0].getMessage(),
+            "connector-data dropped undeclared filter region "
+            "matching a result column on /site/dq-warn",
+        )
+        self.assertTrue(any("junk" in r.getMessage() for r in debugs))
+
+    def test_junk_extra_conditions_and_file_drops_log_debug_only(self):
+        ctx = _discodata_provider(path="/site/debug-only", parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+        cond = [{"eq": ["status", {"literal": "active"}]}]
+
+        with patch(ADAPTER_POST, side_effect=fake), self.assertLogs(
+            "eea.api.dataconnector.payload", level="DEBUG"
+        ) as discodata_logs:
+            connector_data_response(
+                ctx,
+                _post_request(
+                    form={"utm_source": "x"},
+                    body={
+                        "form": {
+                            "country": "DE",
+                            "cachebust": "1",
+                            "extra_conditions": cond,
+                        }
+                    },
+                ),
+            )
+
+        discodata_warns = [
+            r for r in discodata_logs.records if r.levelno >= logging.WARNING
+        ]
+        discodata_debugs = "\n".join(
+            r.getMessage() for r in discodata_logs.records if r.levelno == logging.DEBUG
+        )
+        self.assertEqual(discodata_warns, [])
+        self.assertIn("cachebust", discodata_debugs)
+        self.assertIn("extra_conditions", discodata_debugs)
+        self.assertIn("utm_source", discodata_debugs)
+
+        file_ctx = _file_provider(b"country,value\nDE,10\n", path="/site/file-debug")
+        with self.assertLogs(
+            "eea.api.dataconnector.payload", level="DEBUG"
+        ) as file_logs:
+            connector_data_response(
+                file_ctx, _get_request({"country": "DE", "cachebust": "1"})
+            )
+
+        file_warns = [r for r in file_logs.records if r.levelno >= logging.WARNING]
+        file_debugs = "\n".join(
+            r.getMessage() for r in file_logs.records if r.levelno == logging.DEBUG
+        )
+        self.assertEqual(file_warns, [])
+        self.assertIn("cachebust", file_debugs)
+
+
+class TestDirectProviderStoredDataQuery(ConnectorDataSeamBase):
+    """Pin behaviour change 7: direct provider views apply stored data_query."""
+
+    STORED_DE_FILTER = (
+        {
+            "i": "country",
+            "o": "eea.api.dataconnector.queryparser._equal",
+            "v": "DE",
+        },
+    )
+
+    def test_discodata_direct_provider_applies_stored_data_query(self):
+        ctx = _discodata_provider(
+            parameters=["t*country"],
+            data_query=list(self.STORED_DE_FILTER),
+        )
+        fake = FakeDiscodata(
+            rows=[
+                {"country": "DE", "value": 10},
+                {"country": "FR", "value": 20},
+            ]
+        )
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            data = DataProviderForConnectors(ctx, _get_request()).provided_data
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("t.country = 'DE'", fake.calls[0][1]["query"])
+        self.assertEqual(data["results"], {"country": ["DE"], "value": [10]})
+
+    def test_file_direct_provider_applies_stored_data_query(self):
+        ctx = _file_provider(
+            b"country,value\nDE,10\nFR,20\n",
+            data_query=list(self.STORED_DE_FILTER),
+        )
+
+        data = DataProviderForFiles(ctx, _get_request()).provided_data
+
+        self.assertEqual(data["results"], {"country": ["DE"], "value": ["10"]})
+
+
+class TestEchoedDbVersion(ConnectorDataSeamBase):
+    """Verify payload.form always echoes db_version without changing cache or SQL."""
+
+    def test_file_provider_echoes_db_version_and_shares_cache(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\n", path="/site/file-echo")
+
+        bare = connector_data_response(ctx, _get_request())
+        # Mutate blob without changing revision to prove cache reuse across db_version.
+        ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        v2 = connector_data_response(ctx, _get_request({"db_version": "v2"}))
+        ver_a = connector_data_response(ctx, _get_request({"db_version": "a"}))
+        ver_b = connector_data_response(ctx, _get_request({"db_version": "b"}))
+        post_override = connector_data_response(
+            ctx,
+            _post_request(
+                form={"db_version": "v1"}, body={"form": {"db_version": "v3"}}
+            ),
+        )
+
+        expected = {"country": ["DE", "FR"], "value": ["10", "20"]}
+        self.assertEqual(bare["data"]["results"], expected)
+        self.assertEqual(v2["data"]["results"], expected)
+        self.assertEqual(ver_a["data"]["results"], expected)
+        self.assertEqual(ver_b["data"]["results"], expected)
+        self.assertEqual(post_override["data"]["results"], expected)
+        self.assertEqual(bare["payload"]["form"], {"db_version": "latest"})
+        self.assertEqual(v2["payload"]["form"], {"db_version": "v2"})
+        self.assertEqual(ver_a["payload"]["form"], {"db_version": "a"})
+        self.assertEqual(ver_b["payload"]["form"], {"db_version": "b"})
+        self.assertEqual(post_override["payload"]["form"], {"db_version": "v3"})
+
+    def test_file_provider_invalid_db_version_echoes_latest(self):
+        ctx = _file_provider(
+            b"country,value\nDE,10\nFR,20\n", path="/site/file-echo-invalid"
+        )
+
+        bare = connector_data_response(ctx, _get_request())
+        ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        invalid = connector_data_response(ctx, _get_request({"db_version": "a-b"}))
+
+        self.assertEqual(invalid["data"], bare["data"])
+        self.assertEqual(invalid["payload"]["form"], {"db_version": "latest"})
+
+    def test_discodata_without_placeholder_echoes_db_version_and_shares_upstream_call(
+        self,
+    ):
+        ctx = _discodata_provider(
+            path="/site/disco-echo-no-placeholder",
+            sql_query="SELECT * FROM tbl",
+            parameters=["country"],
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            ver_a = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": "v1"})
+            )
+            ver_b = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": "v2"})
+            )
+            omitted = connector_data_response(ctx, _get_request({"country": "DE"}))
+
+        self.assertEqual(len(fake.calls), 1)
+        upstream_sql = fake.calls[0][1]["query"]
+        self.assertNotIn("v1", upstream_sql)
+        self.assertNotIn("v2", upstream_sql)
+        self.assertNotIn("latest", upstream_sql)
+        self.assertEqual(
+            ver_a["payload"]["form"], {"country": "DE", "db_version": "v1"}
+        )
+        self.assertEqual(
+            ver_b["payload"]["form"], {"country": "DE", "db_version": "v2"}
+        )
+        self.assertEqual(
+            omitted["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
+        self.assertEqual(ver_b["data"], ver_a["data"])
+        self.assertEqual(omitted["data"], ver_a["data"])
+
+
+def test_suite():
+    """Test suite."""
+    return unittest.defaultTestLoader.loadTestsFromName(__name__)

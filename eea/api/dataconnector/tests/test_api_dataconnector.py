@@ -17,7 +17,6 @@ from zExceptions import NotFound
 
 from eea.api.dataconnector.api.dataconnector import (
     _connector_data_cache_key,
-    _context_cache_revision,
     _get_virtual_connector_data,
     _normalize_provider_data,
     _provider_name,
@@ -28,6 +27,7 @@ from eea.api.dataconnector.interfaces import (
     IConnectorDataProvider,
     IFileDataProvider,
 )
+from eea.api.dataconnector.providers import context_cache_revision
 
 MODULE = "eea.api.dataconnector.api.dataconnector"
 
@@ -175,7 +175,7 @@ class ConnectorDataContractTest(unittest.TestCase):
         context.modified = lambda: "2026-08-18T10:00:00Z"
 
         self.assertEqual(
-            _context_cache_revision(context),
+            context_cache_revision(context),
             "0101010101010101:2026-08-18T10:00:00Z",
         )
 
@@ -185,7 +185,7 @@ class ConnectorDataContractTest(unittest.TestCase):
         context.modified = lambda: "2026-08-18T10:00:00Z"
 
         self.assertEqual(
-            _context_cache_revision(context),
+            context_cache_revision(context),
             "2026-08-18T10:00:00Z",
         )
 
@@ -194,7 +194,7 @@ class ConnectorDataContractTest(unittest.TestCase):
         context.modified = lambda: "2026-08-18T10:00:00Z"
 
         self.assertEqual(
-            _context_cache_revision(context),
+            context_cache_revision(context),
             "2026-08-18T10:00:00Z",
         )
 
@@ -202,10 +202,10 @@ class ConnectorDataContractTest(unittest.TestCase):
         context = AcquisitionNode()
         context._p_serial = b"\x01" * 8
         context.modified = lambda: "2026-08-18T10:00:00Z"
-        first = _context_cache_revision(context)
+        first = context_cache_revision(context)
         context.modified = lambda: "2026-08-18T10:01:00Z"
 
-        self.assertNotEqual(first, _context_cache_revision(context))
+        self.assertNotEqual(first, context_cache_revision(context))
 
     def test_content_revision_changes_cache_identity(self):
         first = _connector_data_cache_key(

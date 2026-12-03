@@ -3,6 +3,46 @@ Changelog
 
 13.1-dev0 - (unreleased)
 ---------------------------
+* Fix: Allow-list ``@connector-data`` request parameters per provider type
+  (declared ``parameters``, ``p``, ``nrOfHits``, and conditional
+  ``db_version`` for Discodata; CSV header columns, ``p``, and ``nrOfHits``
+  for File/CSV) for execution, cache key, and echoed ``payload``, normalize
+  the cache key independently of the echoed payload, and log a one-time
+  warning per provider path and parameter name when a dropped Discodata name
+  matches a result column - refs #310348
+  [razvanMiu]
+* Change: Discodata providers with no declared ``parameters`` no longer
+  filter by URL or request-body names - refs #310348
+  [razvanMiu]
+* Change: An undeclared request name that matches a result column no longer
+  filters rows - refs #310348
+  [razvanMiu]
+* Fix: Typed ``name:float`` filters now apply, and parameter names containing
+  ``float`` are no longer mangled - refs #310348
+  [razvanMiu]
+* Fix: File/CSV providers now paginate from URL ``p`` and ``nrOfHits``
+  parameters - refs #310348
+  [razvanMiu]
+* Change: The echoed ``payload`` omits names that are not allowed, except
+  ``db_version`` which is always echoed (the client's valid value or
+  ``latest``), as before this release. Until ``eea/volto-datablocks#167``
+  ships, SSR preload misses (one extra POST per datablock, same backend cache
+  entry, no extra Discodata load) for visitors whose URL carries an unallowed
+  name and for blocks whose config form carries an undeclared name - refs
+  #310348
+  [razvanMiu]
+* Change: ``extra_conditions`` is no longer accepted from requests (no
+  released frontend sent it) - refs #310348
+  [razvanMiu]
+* Change: The connector's stored ``data_query`` (editor-saved filter) now also
+  applies on the classic ``@@provided_data`` table and the
+  ``@@download-provider-data`` xlsx export, so they match what the charts
+  show - refs #310348
+  [razvanMiu]
+* Fix: ``db_version`` is accepted only as a single identifier token (letters,
+  digits, underscore); non-string, repeated, and other invalid values no
+  longer answer 500 and fall back to ``latest`` - refs #310348
+  [razvanMiu]
 * Fix: Discodata requests use a 5.0s connect and 30.0s read timeout, tuned by
   ``DISCODATA_CONNECT_TIMEOUT``, ``DISCODATA_READ_TIMEOUT`` and
   ``DISCODATA_TIMEOUT``; failures answer 502 and timeouts answer 504 instead
