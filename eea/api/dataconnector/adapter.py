@@ -99,6 +99,92 @@ def _get_discodata_timeouts():
     return connect, read_timeout
 
 
+def _transport_error(err, started, endpoint, identity):
+    endpoint_wide, error = _classify(err)
+    reason = (
+        "Discodata timeout" if error is GatewayTimeout else "Discodata request failed"
+    )
+    _log_failure(reason, time.monotonic() - started, endpoint, err)
+    _trip(endpoint, identity, endpoint_wide, error)
+    return error(f"{reason} on {endpoint}")
+
+
+def _record_answer(endpoint, identity, status):
+    breaker.record_endpoint(endpoint)
+    if status >= 500:
+        breaker.trip_query(endpoint, identity, BadGateway)
+        return
+    breaker.record_success(endpoint, identity)
+
+
+def _post(endpoint, identity, data):
+    """POST under the breakers; return the answer and the seconds it took."""
+    connect, read = _get_discodata_timeouts()
+    with breaker.guard(endpoint, identity):
+        started = time.monotonic()
+        try:
+            req = requests.post(endpoint, data, timeout=(connect, read))
+        except requests.RequestException as err:
+            raise _transport_error(err, started, endpoint, identity) from err
+        elapsed = time.monotonic() - started
+        _record_answer(endpoint, identity, req.status_code)
+    return req, elapsed
+
+
+def _rows(req, elapsed, endpoint):
+    """Return usable answer rows, or None for an ``{"errors": ...}`` answer."""
+    if not 200 <= req.status_code < 300:
+        _log_failure(
+            f"Discodata answered HTTP {req.status_code}",
+            elapsed,
+            endpoint,
+            req.text,
+        )
+        raise BadGateway(f"Discodata answered HTTP {req.status_code} on {endpoint}")
+
+    try:
+        payload = req.json()
+    except ValueError as err:
+        _log_failure("Discodata returned invalid JSON", elapsed, endpoint, req.text)
+        raise BadGateway(f"Discodata returned invalid JSON on {endpoint}") from err
+
+    if not isinstance(payload, dict):
+        _log_failure(
+            "Discodata returned an unusable payload",
+            elapsed,
+            endpoint,
+            type(payload).__name__,
+        )
+        raise BadGateway(f"Discodata returned an unusable payload on {endpoint}")
+
+    sql_errors = payload.get("errors")
+    if sql_errors:
+        logger.warning(
+            "Discodata reported errors after %.3fs on %s: %s",
+            elapsed,
+            endpoint,
+            sql_errors,
+        )
+        return None
+
+    raw_rows = payload.get("results")
+    if raw_rows is None:
+        return []
+
+    if not isinstance(raw_rows, list) or not all(
+        isinstance(row, dict) for row in raw_rows
+    ):
+        _log_failure(
+            "Discodata returned unusable results",
+            elapsed,
+            endpoint,
+            type(raw_rows).__name__,
+        )
+        raise BadGateway(f"Discodata returned unusable results on {endpoint}")
+
+    return raw_rows
+
+
 @adapter(IConnectorDataProvider, IBrowserRequest)
 @implementer(IDataProvider)
 class DataProviderForConnectors:
@@ -148,84 +234,12 @@ class DataProviderForConnectors:
 
         endpoint = self.context.endpoint_url
         identity = _query_identity(self.context.sql_query, form)
-        connect_timeout, read_timeout = _get_discodata_timeouts()
-        with breaker.guard(endpoint, identity):
-            started = time.monotonic()
-            try:
-                req = requests.post(
-                    endpoint,
-                    data,
-                    timeout=(connect_timeout, read_timeout),
-                )
-            except requests.RequestException as err:
-                endpoint_wide, error = _classify(err)
-                reason = (
-                    "Discodata timeout"
-                    if error is GatewayTimeout
-                    else "Discodata request failed"
-                )
-                _log_failure(reason, time.monotonic() - started, endpoint, err)
-                _trip(endpoint, identity, endpoint_wide, error)
-                raise error(f"{reason} on {endpoint}") from err
-
-            breaker.record_endpoint(endpoint)
-            if req.status_code >= 500:
-                breaker.trip_query(endpoint, identity, BadGateway)
-            else:
-                breaker.record_success(endpoint, identity)
-
-        elapsed = time.monotonic() - started
-        if not 200 <= req.status_code < 300:
-            _log_failure(
-                f"Discodata answered HTTP {req.status_code}",
-                elapsed,
-                endpoint,
-                req.text,
-            )
-            raise BadGateway(f"Discodata answered HTTP {req.status_code} on {endpoint}")
-
-        try:
-            payload = req.json()
-        except ValueError as err:
-            _log_failure("Discodata returned invalid JSON", elapsed, endpoint, req.text)
-            raise BadGateway(f"Discodata returned invalid JSON on {endpoint}") from err
-
-        if not isinstance(payload, dict):
-            _log_failure(
-                "Discodata returned an unusable payload",
-                elapsed,
-                endpoint,
-                type(payload).__name__,
-            )
-            raise BadGateway(f"Discodata returned an unusable payload on {endpoint}")
-
-        sql_errors = payload.get("errors")
-        if sql_errors:
-            logger.warning(
-                "Discodata reported errors after %.3fs on %s: %s",
-                elapsed,
-                endpoint,
-                sql_errors,
-            )
+        req, elapsed = _post(endpoint, identity, data)
+        rows = _rows(req, elapsed, endpoint)
+        if rows is None:
             return {"results": {}, "metadata": metadata}
-
-        raw_rows = payload.get("results")
-        if raw_rows is None:
-            raw_rows = []
-
-        if not isinstance(raw_rows, list) or not all(
-            isinstance(row, dict) for row in raw_rows
-        ):
-            _log_failure(
-                "Discodata returned unusable results",
-                elapsed,
-                endpoint,
-                type(raw_rows).__name__,
-            )
-            raise BadGateway(f"Discodata returned unusable results on {endpoint}")
-
         return {
-            "results": filteredData(raw_rows, data_query),
+            "results": filteredData(rows, data_query),
             "metadata": metadata,
         }
 
