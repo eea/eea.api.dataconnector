@@ -76,7 +76,7 @@ The read timeout applies to each socket read, not to the whole exchange, so a
 large or slowly delivered answer is not bounded by it.
 
 Two circuit breakers bound the shared service: one per endpoint for requests
-that never got an answer, and one per statement and paging for read timeouts,
+that could not connect, and one per statement and paging for read timeouts,
 HTTP 5xx answers and bodies that stall or truncate. Filters stay out of the key,
 so every virtual page and filter variant of a statement shares a circuit. An
 open circuit fails fast for ``DISCODATA_CIRCUIT_COOLDOWN`` seconds (15.0 by

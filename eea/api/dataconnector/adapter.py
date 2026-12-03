@@ -7,7 +7,7 @@ import time
 
 import requests
 from mo_sql_parsing import format as sql_format
-from urllib3.exceptions import ReadTimeoutError
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 from zope.component import adapter
 from zope.interface import implementer
 from zope.interface import Interface
@@ -55,12 +55,12 @@ def _query_identity(sql_query, form):
 
 
 def _body_phase_error(err):
-    """Return the error class of a failure that happened after the headers.
+    """Return the error class of a post-connect failure, or ``None`` if connect failed.
 
-    ``requests`` re-raises a stalled body as ``ConnectionError`` and a
-    truncated one as ``ChunkedEncodingError``. Both failed while the answer of
-    one call was read, so they must not open the endpoint-wide circuit. Return
-    ``None`` when the exchange never started.
+    ``requests`` raises ``ChunkedEncodingError``/``ContentDecodingError`` for a
+    truncated or corrupt body, ``ConnectionError(ReadTimeoutError)`` for a
+    stalled body, and ``ConnectionError(ProtocolError)`` for an exchange aborted
+    after the request went out. Return ``None`` when the connection failed.
     """
     body_errors = (
         requests.exceptions.ChunkedEncodingError,
@@ -73,6 +73,8 @@ def _body_phase_error(err):
         cause, ReadTimeoutError
     ):
         return GatewayTimeout
+    if isinstance(err, requests.ConnectionError) and isinstance(cause, ProtocolError):
+        return BadGateway
     return None
 
 

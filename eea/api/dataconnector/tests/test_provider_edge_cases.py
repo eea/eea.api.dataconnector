@@ -83,8 +83,9 @@ ROWS = FakeResponse({"results": [{"a": 1}]})
 
 
 class WireServer:
-    """Serve one HTTP exchange that breaks after the headers were sent.
+    """Serve one HTTP exchange that breaks before or after the headers are sent.
 
+    ``abort`` drops the connection after reading the request with no answer.
     ``stall`` keeps the socket open without sending the rest of the body, so
     the client hits its read timeout while it downloads the body. ``truncate``
     closes the socket before the announced ``Content-Length`` was sent.
@@ -108,6 +109,8 @@ class WireServer:
             return
         with conn:
             conn.recv(65536)
+            if self.mode == "abort":
+                return
             conn.sendall(
                 b"HTTP/1.1 200 OK\r\n"
                 b"Content-Type: application/json\r\n"
@@ -199,6 +202,16 @@ class BodyPhaseFailureTest(ProviderTestBase):
 
     def test_truncated_body_keeps_other_queries_on_the_endpoint(self):
         endpoint, error = self._fail_on_the_wire("truncate")
+        self.assertIsInstance(error, BadGateway)
+
+        with patch(f"{MODULE}.requests.post", return_value=ROWS) as post:
+            data = self._provider(endpoint, sql_query=OTHER_SQL).provided_data
+
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(data["results"], {"a": [1]})
+
+    def test_aborted_exchange_keeps_other_queries_on_the_endpoint(self):
+        endpoint, error = self._fail_on_the_wire("abort")
         self.assertIsInstance(error, BadGateway)
 
         with patch(f"{MODULE}.requests.post", return_value=ROWS) as post:
