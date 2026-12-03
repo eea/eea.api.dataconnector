@@ -29,6 +29,7 @@ from eea.api.dataconnector.interfaces import (
 from eea.api.dataconnector.payload import (
     cache_identity,
     canonicalize_request,
+    echo_payload,
     log_dropped_names,
 )
 from eea.api.dataconnector.providers import context_cache_revision, provider_kind
@@ -199,6 +200,7 @@ class ConnectorData:
             path = self.context.absolute_url()
 
         payload, dropped = self._canonical_request()
+        echoed = echo_payload(payload, self.request.form, self.body.get("form", {}))
 
         result = {
             "connector-data": {
@@ -208,7 +210,7 @@ class ConnectorData:
                     "results": {},
                     "metadata": {},
                 },
-                "payload": payload,
+                "payload": echoed,
             }
         }
 

@@ -155,13 +155,26 @@ def _canonical_file(context, merged, body_data_query):
     )
 
 
-def canonicalize_request(context, query_form=None, body_form=None, data_query=None):
-    """Return ``(form, data_query, dropped)`` for execution, echo, and logging."""
+def _merge_forms(query_form=None, body_form=None):
     merged = dict(query_form or {})
     merged.update(body_form or {})
+    return merged
+
+
+def canonicalize_request(context, query_form=None, body_form=None, data_query=None):
+    """Return ``(form, data_query, dropped)`` for execution, cache key, and logging."""
+    merged = _merge_forms(query_form, body_form)
     if provider_kind(context) == "connector":
         return _canonical_discodata(context, merged, data_query)
     return _canonical_file(context, merged, data_query)
+
+
+def echo_payload(payload, query_form=None, body_form=None):
+    """Return a copy of ``payload`` whose ``form`` always carries ``db_version``."""
+    raw = _merge_forms(query_form, body_form).get("db_version")
+    form = dict(payload.get("form") or {})
+    form["db_version"] = raw if _is_valid_db_version(raw) else "latest"
+    return {**payload, "form": form}
 
 
 def _result_columns(context, results):

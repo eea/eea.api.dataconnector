@@ -582,7 +582,7 @@ class TestDiscodataAllowList(ConnectorDataSeamBase):
 
         self.assertEqual(len(fake.calls), 1)
         self.assertEqual(junk["data"], bare["data"])
-        self.assertEqual(junk["payload"]["form"], {})
+        self.assertEqual(junk["payload"]["form"], {"db_version": "latest"})
 
     def test_mixed_declared_and_junk_params_share_cache_entry(self):
         ctx = _discodata_provider(parameters=["country"])
@@ -604,7 +604,9 @@ class TestDiscodataAllowList(ConnectorDataSeamBase):
         self.assertEqual(len(fake.calls), 1)
         self.assertIn("country = 'DE'", fake.calls[0][1]["query"])
         self.assertEqual(mixed["data"], declared["data"])
-        self.assertEqual(mixed["payload"]["form"], {"country": "DE"})
+        self.assertEqual(
+            mixed["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
 
     def test_extra_conditions_dropped_from_sql_echo_and_cache_key(self):
         ctx = _discodata_provider(parameters=["country"])
@@ -643,7 +645,12 @@ class TestDiscodataAllowList(ConnectorDataSeamBase):
 
         self.assertEqual(len(fake.calls), 1)
         self.assertEqual(with_version["data"], bare["data"])
-        self.assertNotIn("db_version", with_version["payload"]["form"])
+        self.assertEqual(
+            bare["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
+        self.assertEqual(
+            with_version["payload"]["form"], {"country": "DE", "db_version": "v99"}
+        )
 
     def test_request_body_data_query_undeclared_row_dropped_from_sql_echo_and_key(
         self,
@@ -750,7 +757,7 @@ class TestDiscodataAllowList(ConnectorDataSeamBase):
         self.assertNotIn("WHERE", fake.calls[0][1]["query"])
         self.assertEqual(filtered["data"]["results"], {"country": ["DE", "FR"]})
         self.assertEqual(bare["data"]["results"], {"country": ["DE", "FR"]})
-        self.assertEqual(filtered["payload"]["form"], {})
+        self.assertEqual(filtered["payload"]["form"], {"db_version": "latest"})
 
     def test_virtual_discodata_provider_drops_junk_params(self):
         parent = ProviderContext(path="/site/parent")
@@ -931,7 +938,9 @@ class TestFileCsvAllowList(ConnectorDataSeamBase):
 
         self.assertEqual(first["data"]["results"], {"country": ["DE"], "value": ["10"]})
         self.assertEqual(second["data"], first["data"])
-        self.assertEqual(second["payload"]["form"], {"country": "DE"})
+        self.assertEqual(
+            second["payload"]["form"], {"country": "DE", "db_version": "v2"}
+        )
 
     def test_file_undeclared_body_data_query_row_dropped_from_echo_and_key(self):
         ctx = _file_provider(b"country,value\nDE,10\nFR,20\n")
@@ -979,11 +988,15 @@ class TestFileCsvAllowList(ConnectorDataSeamBase):
         self.assertEqual(
             de_resp["data"]["results"], {"country": ["DE"], "value": ["10"]}
         )
-        self.assertEqual(de_resp["payload"]["form"], {"country": "DE"})
+        self.assertEqual(
+            de_resp["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
         self.assertEqual(
             fr_resp["data"]["results"], {"country": ["FR"], "value": ["20"]}
         )
-        self.assertEqual(fr_resp["payload"]["form"], {"country": "FR"})
+        self.assertEqual(
+            fr_resp["payload"]["form"], {"country": "FR", "db_version": "latest"}
+        )
 
     def test_file_utf8_bom_header_recognised_and_filters(self):
         ctx = _file_provider(
@@ -995,7 +1008,9 @@ class TestFileCsvAllowList(ConnectorDataSeamBase):
         )
 
         self.assertEqual(resp["data"]["results"], {"country": ["DE"], "value": ["10"]})
-        self.assertEqual(resp["payload"]["form"], {"country": "DE"})
+        self.assertEqual(
+            resp["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
 
     def test_file_header_cache_refreshes_when_content_revision_changes(self):
         ctx = _file_provider(
@@ -1015,7 +1030,9 @@ class TestFileCsvAllowList(ConnectorDataSeamBase):
         self.assertEqual(
             second["data"]["results"], {"region": ["North"], "amount": ["5"]}
         )
-        self.assertEqual(second["payload"]["form"], {"region": "North"})
+        self.assertEqual(
+            second["payload"]["form"], {"region": "North", "db_version": "latest"}
+        )
 
     def test_file_provider_without_file_drops_filter_params(self):
         ctx = _file_provider(b"", path="/site/file-empty")
@@ -1026,7 +1043,7 @@ class TestFileCsvAllowList(ConnectorDataSeamBase):
         )
 
         self.assertEqual(resp["data"]["results"], {})
-        self.assertEqual(resp["payload"]["form"], {})
+        self.assertEqual(resp["payload"]["form"], {"db_version": "latest"})
 
     def test_file_skips_blank_csv_lines(self):
         ctx = _file_provider(
@@ -1042,7 +1059,9 @@ class TestFileCsvAllowList(ConnectorDataSeamBase):
         self.assertEqual(
             filtered["data"]["results"], {"country": ["FR"], "value": ["20"]}
         )
-        self.assertEqual(filtered["payload"]["form"], {"country": "FR"})
+        self.assertEqual(
+            filtered["payload"]["form"], {"country": "FR", "db_version": "latest"}
+        )
 
     def test_file_skips_leading_blank_line_before_header(self):
         ctx = _file_provider(
@@ -1054,7 +1073,9 @@ class TestFileCsvAllowList(ConnectorDataSeamBase):
         self.assertEqual(
             filtered["data"]["results"], {"country": ["FR"], "value": ["20"]}
         )
-        self.assertEqual(filtered["payload"]["form"], {"country": "FR"})
+        self.assertEqual(
+            filtered["payload"]["form"], {"country": "FR", "db_version": "latest"}
+        )
 
     def test_file_body_data_query_replaces_stored_and_disallowed_falls_back(self):
         stored = [
@@ -1114,11 +1135,17 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
         self.assertEqual(
             url_paged["data"]["results"], {"country": ["FR"], "value": ["20"]}
         )
-        self.assertEqual(url_paged["payload"]["form"], {"p": "2", "nrOfHits": "1"})
+        self.assertEqual(
+            url_paged["payload"]["form"],
+            {"p": "2", "nrOfHits": "1", "db_version": "latest"},
+        )
         self.assertEqual(
             merged_paged["data"]["results"], {"country": ["ES"], "value": ["30"]}
         )
-        self.assertEqual(merged_paged["payload"]["form"], {"p": "3", "nrOfHits": 1})
+        self.assertEqual(
+            merged_paged["payload"]["form"],
+            {"p": "3", "nrOfHits": 1, "db_version": "latest"},
+        )
 
     def test_file_paging_keys_do_not_filter_matching_csv_column(self):
         ctx = _file_provider(b"p,value\nA,10\nB,20\nC,30\n", path="/site/file-col-p")
@@ -1128,7 +1155,10 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
         self.assertEqual(
             resp["data"]["results"], {"p": ["A", "B"], "value": ["10", "20"]}
         )
-        self.assertEqual(resp["payload"]["form"], {"p": "1", "nrOfHits": "2"})
+        self.assertEqual(
+            resp["payload"]["form"],
+            {"p": "1", "nrOfHits": "2", "db_version": "latest"},
+        )
 
     def test_file_string_and_int_paging_share_cache_entry(self):
         ctx = _file_provider(b"country,value\nDE,10\nFR,20\nES,30\n")
@@ -1141,7 +1171,9 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
 
         self.assertEqual(first["data"]["results"], {"country": ["FR"], "value": ["20"]})
         self.assertEqual(second["data"], first["data"])
-        self.assertEqual(second["payload"]["form"], {"p": 2, "nrOfHits": 1})
+        self.assertEqual(
+            second["payload"]["form"], {"p": 2, "nrOfHits": 1, "db_version": "latest"}
+        )
 
     def test_file_invalid_paging_is_ignored_without_error_and_shares_bare_cache(self):
         ctx = _file_provider(b"country,value\nDE,10\nFR,20\n")
@@ -1160,7 +1192,7 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
         for req in invalid_requests:
             resp = connector_data_response(ctx, req)
             self.assertEqual(resp["data"], bare["data"])
-            self.assertEqual(resp["payload"]["form"], {})
+            self.assertEqual(resp["payload"]["form"], {"db_version": "latest"})
 
     def test_discodata_string_and_int_paging_share_cache_entry(self):
         ctx = _discodata_provider(parameters=["country"])
@@ -1183,11 +1215,16 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
         self.assertEqual(get_resp["data"], post_resp["data"])
         self.assertEqual(
             get_resp["payload"]["form"],
-            {"country": "DE", "p": "10", "nrOfHits": "25"},
+            {
+                "country": "DE",
+                "p": "10",
+                "nrOfHits": "25",
+                "db_version": "latest",
+            },
         )
         self.assertEqual(
             post_resp["payload"]["form"],
-            {"country": "DE", "p": 10, "nrOfHits": 25},
+            {"country": "DE", "p": 10, "nrOfHits": 25, "db_version": "latest"},
         )
 
     def test_discodata_invalid_paging_is_ignored_and_shares_bare_cache(self):
@@ -1204,7 +1241,10 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
             ):
                 resp = connector_data_response(ctx, req)
                 self.assertEqual(resp["data"], bare["data"])
-                self.assertEqual(resp["payload"]["form"], {"country": "DE"})
+                self.assertEqual(
+                    resp["payload"]["form"],
+                    {"country": "DE", "db_version": "latest"},
+                )
 
         self.assertEqual(len(fake.calls), 1)
 
@@ -1234,7 +1274,10 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
                         ctx, _get_request({"country": "DE", key: raw})
                     )
                     self.assertEqual(resp["data"], bare["data"])
-                    self.assertEqual(resp["payload"]["form"], {"country": "DE"})
+                    self.assertEqual(
+                        resp["payload"]["form"],
+                        {"country": "DE", "db_version": "latest"},
+                    )
 
         self.assertEqual(len(fake.calls), 1)
 
@@ -1250,7 +1293,10 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
         self.assertEqual(len(fake.calls), 1)
         self.assertEqual(fake.calls[0][1]["p"], 10)
         self.assertIs(type(fake.calls[0][1]["p"]), int)
-        self.assertEqual(resp["payload"]["form"], {"country": "DE", "p": "10"})
+        self.assertEqual(
+            resp["payload"]["form"],
+            {"country": "DE", "p": "10", "db_version": "latest"},
+        )
 
     def test_boolean_paging_in_post_body_is_dropped_and_shares_bare_cache(self):
         disco_ctx = _discodata_provider(
@@ -1268,7 +1314,10 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
                     disco_ctx, _post_request(body={"form": body_form})
                 )
                 self.assertEqual(resp["data"], bare["data"])
-                self.assertEqual(resp["payload"]["form"], {"country": "DE"})
+                self.assertEqual(
+                    resp["payload"]["form"],
+                    {"country": "DE", "db_version": "latest"},
+                )
 
         self.assertEqual(len(fake.calls), 1)
 
@@ -1285,7 +1334,7 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
                 file_ctx, _post_request(body={"form": body_form})
             )
             self.assertEqual(resp["data"], file_bare["data"])
-            self.assertEqual(resp["payload"]["form"], {})
+            self.assertEqual(resp["payload"]["form"], {"db_version": "latest"})
 
     def test_zero_padded_paging_normalises_to_int_and_shares_cache(self):
         disco_ctx = _discodata_provider(
@@ -1345,7 +1394,8 @@ class TestCacheIdentitySeparation(ConnectorDataSeamBase):
         self.assertEqual(len(fake.calls), 1)
         self.assertEqual(get_resp["data"], post_resp["data"])
         self.assertEqual(
-            post_resp["payload"]["form"], {"year": "2024", "country": "DE"}
+            post_resp["payload"]["form"],
+            {"year": "2024", "country": "DE", "db_version": "latest"},
         )
 
         file_ctx = _file_provider(b"country,value\nDE,10\nFR,20\n")
@@ -1380,10 +1430,22 @@ class TestCacheIdentitySeparation(ConnectorDataSeamBase):
 
         self.assertEqual(len(fake.calls), 1)
         self.assertIn("country IN ('FR', 'DE')", fake.calls[0][1]["query"])
-        self.assertEqual(post_first["payload"]["form"], {"country[in]": ["FR", "DE"]})
-        self.assertEqual(post_second["payload"]["form"], {"country[in]": ["DE", "FR"]})
-        self.assertEqual(get_first["payload"]["form"], {"country[in]": "FR,DE"})
-        self.assertEqual(get_second["payload"]["form"], {"country[in]": "DE,FR"})
+        self.assertEqual(
+            post_first["payload"]["form"],
+            {"country[in]": ["FR", "DE"], "db_version": "latest"},
+        )
+        self.assertEqual(
+            post_second["payload"]["form"],
+            {"country[in]": ["DE", "FR"], "db_version": "latest"},
+        )
+        self.assertEqual(
+            get_first["payload"]["form"],
+            {"country[in]": "FR,DE", "db_version": "latest"},
+        )
+        self.assertEqual(
+            get_second["payload"]["form"],
+            {"country[in]": "DE,FR", "db_version": "latest"},
+        )
         self.assertEqual(post_second["data"], post_first["data"])
         self.assertEqual(get_second["data"], post_first["data"])
 
@@ -1463,8 +1525,14 @@ class TestCacheIdentitySeparation(ConnectorDataSeamBase):
             )
 
         self.assertEqual(len(fake.calls), 2)
-        self.assertEqual(first["payload"]["form"], {"year[gte]": [2020, 2024]})
-        self.assertEqual(second["payload"]["form"], {"year[gte]": [2024, 2020]})
+        self.assertEqual(
+            first["payload"]["form"],
+            {"year[gte]": [2020, 2024], "db_version": "latest"},
+        )
+        self.assertEqual(
+            second["payload"]["form"],
+            {"year[gte]": [2024, 2020], "db_version": "latest"},
+        )
 
     def test_mixed_type_list_values_sort_by_json_repr_without_error(self):
         ctx = _discodata_provider(parameters=["code"])
@@ -1479,8 +1547,12 @@ class TestCacheIdentitySeparation(ConnectorDataSeamBase):
             )
 
         self.assertEqual(len(fake.calls), 1)
-        self.assertEqual(first["payload"]["form"], {"code": ["b", 1]})
-        self.assertEqual(second["payload"]["form"], {"code": [1, "b"]})
+        self.assertEqual(
+            first["payload"]["form"], {"code": ["b", 1], "db_version": "latest"}
+        )
+        self.assertEqual(
+            second["payload"]["form"], {"code": [1, "b"], "db_version": "latest"}
+        )
         self.assertEqual(second["data"], first["data"])
 
     def test_whitespace_empty_and_filter_types_are_not_normalised(self):
@@ -1716,6 +1788,86 @@ class TestDirectProviderStoredDataQuery(ConnectorDataSeamBase):
         data = DataProviderForFiles(ctx, _get_request()).provided_data
 
         self.assertEqual(data["results"], {"country": ["DE"], "value": ["10"]})
+
+
+class TestEchoedDbVersion(ConnectorDataSeamBase):
+    """Verify payload.form always echoes db_version without changing cache or SQL."""
+
+    def test_file_provider_echoes_db_version_and_shares_cache(self):
+        ctx = _file_provider(b"country,value\nDE,10\nFR,20\n", path="/site/file-echo")
+
+        bare = connector_data_response(ctx, _get_request())
+        # Mutate blob without changing revision to prove cache reuse across db_version.
+        ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        v2 = connector_data_response(ctx, _get_request({"db_version": "v2"}))
+        ver_a = connector_data_response(ctx, _get_request({"db_version": "a"}))
+        ver_b = connector_data_response(ctx, _get_request({"db_version": "b"}))
+        post_override = connector_data_response(
+            ctx,
+            _post_request(
+                form={"db_version": "v1"}, body={"form": {"db_version": "v3"}}
+            ),
+        )
+
+        expected = {"country": ["DE", "FR"], "value": ["10", "20"]}
+        self.assertEqual(bare["data"]["results"], expected)
+        self.assertEqual(v2["data"]["results"], expected)
+        self.assertEqual(ver_a["data"]["results"], expected)
+        self.assertEqual(ver_b["data"]["results"], expected)
+        self.assertEqual(post_override["data"]["results"], expected)
+        self.assertEqual(bare["payload"]["form"], {"db_version": "latest"})
+        self.assertEqual(v2["payload"]["form"], {"db_version": "v2"})
+        self.assertEqual(ver_a["payload"]["form"], {"db_version": "a"})
+        self.assertEqual(ver_b["payload"]["form"], {"db_version": "b"})
+        self.assertEqual(post_override["payload"]["form"], {"db_version": "v3"})
+
+    def test_file_provider_invalid_db_version_echoes_latest(self):
+        ctx = _file_provider(
+            b"country,value\nDE,10\nFR,20\n", path="/site/file-echo-invalid"
+        )
+
+        bare = connector_data_response(ctx, _get_request())
+        ctx.file.data = b"country,value\nDE,999\nFR,20\n"
+        invalid = connector_data_response(ctx, _get_request({"db_version": "a-b"}))
+
+        self.assertEqual(invalid["data"], bare["data"])
+        self.assertEqual(invalid["payload"]["form"], {"db_version": "latest"})
+
+    def test_discodata_without_placeholder_echoes_db_version_and_shares_upstream_call(
+        self,
+    ):
+        ctx = _discodata_provider(
+            path="/site/disco-echo-no-placeholder",
+            sql_query="SELECT * FROM tbl",
+            parameters=["country"],
+        )
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            ver_a = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": "v1"})
+            )
+            ver_b = connector_data_response(
+                ctx, _get_request({"country": "DE", "db_version": "v2"})
+            )
+            omitted = connector_data_response(ctx, _get_request({"country": "DE"}))
+
+        self.assertEqual(len(fake.calls), 1)
+        upstream_sql = fake.calls[0][1]["query"]
+        self.assertNotIn("v1", upstream_sql)
+        self.assertNotIn("v2", upstream_sql)
+        self.assertNotIn("latest", upstream_sql)
+        self.assertEqual(
+            ver_a["payload"]["form"], {"country": "DE", "db_version": "v1"}
+        )
+        self.assertEqual(
+            ver_b["payload"]["form"], {"country": "DE", "db_version": "v2"}
+        )
+        self.assertEqual(
+            omitted["payload"]["form"], {"country": "DE", "db_version": "latest"}
+        )
+        self.assertEqual(ver_b["data"], ver_a["data"])
+        self.assertEqual(omitted["data"], ver_a["data"])
 
 
 def test_suite():

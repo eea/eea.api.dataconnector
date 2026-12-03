@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from zope.interface import alsoProvides
 
 from eea.api.dataconnector.interfaces import IConnectorDataProvider
-from eea.api.dataconnector.payload import canonicalize_request
+from eea.api.dataconnector.payload import canonicalize_request, echo_payload
 
 
 def _discodata_context(parameters=None, sql_query="SELECT * FROM tbl"):
@@ -65,4 +65,24 @@ class TestCanonicalForm(unittest.TestCase):
         self.assertEqual(
             canonicalize_request(ctx, {"db_version": ""})[0],
             {"db_version": "latest"},
+        )
+
+
+class TestEchoPayload(unittest.TestCase):
+    """Tests for echo_payload."""
+
+    def test_does_not_mutate_canonical_payload_and_body_overrides_url(self):
+        canonical = {"data_query": [], "form": {"country": "DE"}}
+
+        from_url = echo_payload(canonical, {"db_version": "v1"})
+        overridden = echo_payload(canonical, {"db_version": "v1"}, {"db_version": "v2"})
+        invalid_body = echo_payload(
+            canonical, {"db_version": "v1"}, {"db_version": "a-b"}
+        )
+
+        self.assertEqual(canonical, {"data_query": [], "form": {"country": "DE"}})
+        self.assertEqual(from_url["form"], {"country": "DE", "db_version": "v1"})
+        self.assertEqual(overridden["form"], {"country": "DE", "db_version": "v2"})
+        self.assertEqual(
+            invalid_body["form"], {"country": "DE", "db_version": "latest"}
         )

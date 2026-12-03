@@ -23,11 +23,13 @@ Changelog
 * Fix: File/CSV providers now paginate from URL ``p`` and ``nrOfHits``
   parameters - refs #310348
   [razvanMiu]
-* Change: The echoed ``payload`` omits names that are not allowed. Until
-  ``eea/volto-datablocks#167`` ships, SSR preload misses (one extra POST per
-  datablock, same backend cache entry, no extra Discodata load) for visitors
-  whose URL carries an unallowed name and for blocks whose config form carries
-  an undeclared name - refs #310348
+* Change: The echoed ``payload`` omits names that are not allowed, except
+  ``db_version`` which is always echoed (the client's valid value or
+  ``latest``), as before this release. Until ``eea/volto-datablocks#167``
+  ships, SSR preload misses (one extra POST per datablock, same backend cache
+  entry, no extra Discodata load) for visitors whose URL carries an unallowed
+  name and for blocks whose config form carries an undeclared name - refs
+  #310348
   [razvanMiu]
 * Change: ``extra_conditions`` is no longer accepted from requests (no
   released frontend sent it) - refs #310348
