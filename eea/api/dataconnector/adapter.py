@@ -243,7 +243,6 @@ class DataProviderForConnectors:
             "metadata": metadata,
         }
 
-    # TO DO: persistent caching, periodical refresh, etc
     def _provided_data(self):
         """provided data"""
         if not self.context.sql_query:
