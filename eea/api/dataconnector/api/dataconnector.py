@@ -29,10 +29,9 @@ from eea.api.dataconnector.interfaces import (
 from eea.api.dataconnector.payload import (
     cache_identity,
     canonicalize_request,
-    context_cache_revision,
     log_dropped_names,
-    provider_kind,
 )
+from eea.api.dataconnector.providers import context_cache_revision, provider_kind
 
 # Set the default logging level to ERROR
 log_level = os.environ.get("LOG_LEVEL", "ERROR")

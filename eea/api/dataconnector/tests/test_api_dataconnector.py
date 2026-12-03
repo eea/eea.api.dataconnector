@@ -27,7 +27,7 @@ from eea.api.dataconnector.interfaces import (
     IConnectorDataProvider,
     IFileDataProvider,
 )
-from eea.api.dataconnector.payload import context_cache_revision
+from eea.api.dataconnector.providers import context_cache_revision
 
 MODULE = "eea.api.dataconnector.api.dataconnector"
 

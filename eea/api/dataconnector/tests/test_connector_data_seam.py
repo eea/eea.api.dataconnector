@@ -31,7 +31,8 @@ from eea.api.dataconnector.interfaces import (
     IDataProvider,
     IFileDataProvider,
 )
-from eea.api.dataconnector.payload import reset_file_header_cache, reset_warned_drops
+from eea.api.dataconnector.payload import reset_warned_drops
+from eea.api.dataconnector.providers import reset_file_header_cache
 
 ENDPOINT = "https://discodata.eea.europa.eu/sql"
 ADAPTER_POST = "eea.api.dataconnector.adapter.requests.post"

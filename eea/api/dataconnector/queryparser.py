@@ -8,12 +8,8 @@ from plone.restapi.deserializer import json_body
 from zope.component import getUtility
 from zope.dottedname.resolve import resolve
 
-from eea.api.dataconnector.payload import (
-    CONTROL_KEYS,
-    canonicalize_request,
-    getParameters,
-    parse_filter_key,
-)
+from eea.api.dataconnector.filterkeys import getParameters, parse_filter_key
+from eea.api.dataconnector.payload import CONTROL_KEYS, canonicalize_request
 
 Row = namedtuple("Row", ["index", "values", "table", "collate"])
 _DISCODATA_CONTROL_KEYS = CONTROL_KEYS | frozenset(("db_version",))

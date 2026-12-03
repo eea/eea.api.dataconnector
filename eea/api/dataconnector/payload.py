@@ -2,181 +2,20 @@
 
 import json
 import logging
-import re
-from collections import OrderedDict
-from threading import Lock
 
 from Acquisition import aq_base
 
-from eea.api.dataconnector.interfaces import (
-    IConnectorDataProvider,
-    IFileDataProvider,
-)
-from eea.api.dataconnector.io_csv import read_csv_headers
-from eea.api.dataconnector.utils import parse_positive_int
+from eea.api.dataconnector.filterkeys import getParameters, parse_filter_key
+from eea.api.dataconnector.providers import file_headers, provider_kind
+from eea.api.dataconnector.utils import BoundedCache, parse_positive_int
 
 logger = logging.getLogger(__name__)
 
-
-class _BoundedCache:
-    """Thread-safe bounded LRU cache."""
-
-    def __init__(self, maxsize):
-        self.maxsize = maxsize
-        self._items = OrderedDict()
-        self._lock = Lock()
-
-    def _evict(self):
-        while len(self._items) > self.maxsize:
-            self._items.popitem(last=False)
-
-    def get(self, key):
-        with self._lock:
-            value = self._items.get(key)
-            if value is not None:
-                self._items.move_to_end(key)
-            return value
-
-    def put(self, key, value):
-        with self._lock:
-            self._items[key] = value
-            self._items.move_to_end(key)
-            self._evict()
-
-    def add_once(self, key):
-        with self._lock:
-            if key in self._items:
-                return False
-            self._items[key] = True
-            self._evict()
-            return True
-
-    def clear(self):
-        with self._lock:
-            self._items.clear()
-
-
-FILTER_OPERATORS = (
-    "gt",
-    "gte",
-    "lt",
-    "lte",
-    "eq",
-    "ne",
-    "in",
-    "nin",
-    "like",
-    "not_like",
-)
-FILTER_TYPES = ("int", "float")
 CONTROL_KEYS = frozenset(("p", "nrOfHits"))
 SET_OPERATORS = frozenset(("in", "nin"))
 
-_ZODB_INITIAL_SERIAL = b"\x00" * 8
-_FILE_HEADER_CACHE_MAX = 512
-_file_header_cache = _BoundedCache(_FILE_HEADER_CACHE_MAX)
 _WARNED_DROPS_MAX = 2048
-_warned_drops = _BoundedCache(_WARNED_DROPS_MAX)
-
-_OPS_PATTERN = "|".join(FILTER_OPERATORS)
-_TYPES_PATTERN = "|".join(FILTER_TYPES)
-_FILTER_KEY_RE = re.compile(
-    rf"(?P<index>.+?)(?:\[(?P<op>{_OPS_PATTERN})\]|:(?P<type>{_TYPES_PATTERN}))*",
-    re.DOTALL,
-)
-
-
-def parse_filter_key(expression):
-    """Split a ``name[op]:type`` or ``name:type[op]`` key into ``(index, op, type)``."""
-    match = _FILTER_KEY_RE.fullmatch(expression)
-    if not match:
-        return expression, None, None
-    return match.group("index"), match.group("op"), match.group("type")
-
-
-def _parse_declared_parameter(row):
-    parts = row.split("*")
-    if len(parts) == 1:
-        return row, ""
-    if len(parts) == 2:
-        return parts[1], parts[0]
-    return None, None
-
-
-def getParameters(params_expression):
-    """Parse ``table*param`` declarations into ``{param: table}``."""
-    if not params_expression:
-        return None
-    parameters = {}
-    for row in params_expression:
-        param, table = _parse_declared_parameter(row)
-        if param:
-            parameters[param] = table
-    return parameters
-
-
-def provider_kind(context):
-    """Return ``'file'``, ``'connector'``, or ``None`` for context."""
-    has_file = getattr(aq_base(context), "file", None) is not None
-    is_file = IFileDataProvider.providedBy(context)
-    is_connector = IConnectorDataProvider.providedBy(context)
-    if is_file and has_file:
-        return "file"
-    if is_connector:
-        return "connector"
-    if is_file:
-        return "file"
-    return None
-
-
-def _format_serial(serial):
-    """Format a ZODB ``_p_serial`` value, ignoring the uncommitted sentinel."""
-    if not serial or serial == _ZODB_INITIAL_SERIAL:
-        return ""
-    try:
-        return serial.hex()
-    except AttributeError:
-        return str(serial)
-
-
-def context_cache_revision(context):
-    """Return a stable revision that changes when provider content is edited."""
-    raw = aq_base(context)
-    serial = _format_serial(getattr(raw, "_p_serial", None))
-    modified = getattr(raw, "modified", None)
-    if callable(modified):
-        modified = modified()
-    modified_str = "" if modified is None else str(modified)
-    return ":".join(value for value in (serial, modified_str) if value)
-
-
-def reset_file_header_cache():
-    _file_header_cache.clear()
-
-
-def _file_header_cache_key(context):
-    revision = context_cache_revision(context)
-    if not revision:
-        return None
-    return "/".join(context.getPhysicalPath()), revision
-
-
-def _file_headers(context):
-    file_obj = getattr(aq_base(context), "file", None)
-    if file_obj is None:
-        return frozenset()
-
-    cache_key = _file_header_cache_key(context)
-    if cache_key is None:
-        return frozenset(read_csv_headers(file_obj))
-
-    cached = _file_header_cache.get(cache_key)
-    if cached is not None:
-        return cached
-
-    headers = frozenset(read_csv_headers(file_obj))
-    _file_header_cache.put(cache_key, headers)
-    return headers
+_warned_drops = BoundedCache(_WARNED_DROPS_MAX)
 
 
 def _stored_data_query(context):
@@ -300,7 +139,7 @@ def _canonical_discodata(context, merged, body_data_query):
 
 
 def _canonical_file(context, merged, body_data_query):
-    headers = _file_headers(context)
+    headers = file_headers(context)
     return _canonicalize(
         context,
         merged,
