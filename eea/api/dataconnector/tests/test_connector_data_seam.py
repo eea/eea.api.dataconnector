@@ -390,10 +390,10 @@ class TestConnectorDataSeamBaseline(ConnectorDataSeamBase):
             )
 
         self.assertEqual(len(fake.calls), 2)
-        self.assertEqual(fake.calls[0][1]["p"], "2")
-        self.assertEqual(fake.calls[0][1]["nrOfHits"], "25")
-        self.assertEqual(fake.calls[1][1]["p"], "3")
-        self.assertEqual(fake.calls[1][1]["nrOfHits"], "25")
+        self.assertEqual(fake.calls[0][1]["p"], 2)
+        self.assertEqual(fake.calls[0][1]["nrOfHits"], 25)
+        self.assertEqual(fake.calls[1][1]["p"], 3)
+        self.assertEqual(fake.calls[1][1]["nrOfHits"], 25)
 
     def test_virtual_providers_static_preload_and_dynamic_parent_path(self):
         static_preload = {
@@ -995,8 +995,8 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
             )
 
         self.assertEqual(len(fake.calls), 1)
-        self.assertEqual(fake.calls[0][1]["p"], "10")
-        self.assertEqual(fake.calls[0][1]["nrOfHits"], "25")
+        self.assertEqual(fake.calls[0][1]["p"], 10)
+        self.assertEqual(fake.calls[0][1]["nrOfHits"], 25)
         self.assertEqual(get_resp["data"], post_resp["data"])
         self.assertEqual(
             get_resp["payload"]["form"],
@@ -1038,6 +1038,36 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
         self.assertEqual(len(first_fake.calls), 1)
         self.assertNotIn("p", first_fake.calls[0][1])
         self.assertNotIn("nrOfHits", first_fake.calls[0][1])
+
+    def test_discodata_non_canonical_paging_strings_dropped_and_share_bare_cache(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            bare = connector_data_response(ctx, _get_request({"country": "DE"}))
+            for raw in ("1_0", " 10", "+10", "\u0661\u0660"):
+                for key in ("p", "nrOfHits"):
+                    resp = connector_data_response(
+                        ctx, _get_request({"country": "DE", key: raw})
+                    )
+                    self.assertEqual(resp["data"], bare["data"])
+                    self.assertEqual(resp["payload"]["form"], {"country": "DE"})
+
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_discodata_string_paging_is_sent_upstream_as_int(self):
+        ctx = _discodata_provider(path="/site/paging-str-10", parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(
+                ctx, _get_request({"country": "DE", "p": "10"})
+            )
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.calls[0][1]["p"], 10)
+        self.assertIs(type(fake.calls[0][1]["p"]), int)
+        self.assertEqual(resp["payload"]["form"], {"country": "DE", "p": "10"})
 
 
 class TestCacheIdentitySeparation(ConnectorDataSeamBase):

@@ -19,7 +19,8 @@ from eea.api.dataconnector.interfaces import (
     IConnectorDataProvider,
     IDataProvider,
 )
-from eea.api.dataconnector.utils import parse_positive_float, timing
+from eea.api.dataconnector.payload import CONTROL_KEYS
+from eea.api.dataconnector.utils import parse_positive_float, parse_positive_int, timing
 from eea.api.dataconnector.queryparser import parseQuery
 from eea.api.dataconnector.queryfilter import filteredData
 from eea.api.dataconnector import breaker
@@ -45,8 +46,7 @@ def _log_failure(reason, elapsed, endpoint, detail):
 
 def _paging(form, name):
     """Return one paging value as it is sent upstream, or None."""
-    value = form.get(name)
-    return str(value) if value else None
+    return parse_positive_int(form.get(name))
 
 
 def _query_identity(sql_query, form):
@@ -226,11 +226,10 @@ class DataProviderForConnectors:
 
         data["query"] = formatted_query
 
-        if form.get("p"):
-            data["p"] = form.get("p")
-
-        if form.get("nrOfHits"):
-            data["nrOfHits"] = form.get("nrOfHits")
+        for key in sorted(CONTROL_KEYS):
+            value = _paging(form, key)
+            if value is not None:
+                data[key] = value
 
         endpoint = self.context.endpoint_url
         identity = _query_identity(self.context.sql_query, form)

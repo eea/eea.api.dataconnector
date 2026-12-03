@@ -33,15 +33,20 @@ def parse_non_negative_float(value, default):
     return number if number >= 0 else default
 
 
+def _as_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value)
+    return None
+
+
 def parse_positive_int(value):
     """Return value as a positive int, or None when it is not one."""
-    if isinstance(value, (bool, float)):
-        return None
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return None
-    return number if number > 0 else None
+    number = _as_int(value)
+    return number if number is not None and number > 0 else None
 
 
 def timing(f):
