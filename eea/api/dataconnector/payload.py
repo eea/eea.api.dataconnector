@@ -17,6 +17,45 @@ from eea.api.dataconnector.utils import parse_positive_int
 
 logger = logging.getLogger(__name__)
 
+
+class _BoundedCache:
+    """Thread-safe bounded LRU cache."""
+
+    def __init__(self, maxsize):
+        self.maxsize = maxsize
+        self._items = OrderedDict()
+        self._lock = Lock()
+
+    def _evict(self):
+        while len(self._items) > self.maxsize:
+            self._items.popitem(last=False)
+
+    def get(self, key):
+        with self._lock:
+            value = self._items.get(key)
+            if value is not None:
+                self._items.move_to_end(key)
+            return value
+
+    def put(self, key, value):
+        with self._lock:
+            self._items[key] = value
+            self._items.move_to_end(key)
+            self._evict()
+
+    def add_once(self, key):
+        with self._lock:
+            if key in self._items:
+                return False
+            self._items[key] = True
+            self._evict()
+            return True
+
+    def clear(self):
+        with self._lock:
+            self._items.clear()
+
+
 FILTER_OPERATORS = (
     "gt",
     "gte",
@@ -31,15 +70,13 @@ FILTER_OPERATORS = (
 )
 FILTER_TYPES = ("int", "float")
 CONTROL_KEYS = frozenset(("p", "nrOfHits"))
-SET_OPERATORS = frozenset((None, "in", "nin"))
+SET_OPERATORS = frozenset(("in", "nin"))
 
 _ZODB_INITIAL_SERIAL = b"\x00" * 8
 _FILE_HEADER_CACHE_MAX = 512
-_file_header_cache = OrderedDict()
-_file_header_lock = Lock()
+_file_header_cache = _BoundedCache(_FILE_HEADER_CACHE_MAX)
 _WARNED_DROPS_MAX = 2048
-_warned_drops = OrderedDict()
-_warned_drops_lock = Lock()
+_warned_drops = _BoundedCache(_WARNED_DROPS_MAX)
 
 _OPS_PATTERN = "|".join(FILTER_OPERATORS)
 _TYPES_PATTERN = "|".join(FILTER_TYPES)
@@ -58,7 +95,6 @@ def parse_filter_key(expression):
 
 
 def _parse_declared_parameter(row):
-    """Split an optional ``table*param`` declaration into ``(param, table)``."""
     parts = row.split("*")
     if len(parts) == 1:
         return row, ""
@@ -115,37 +151,17 @@ def context_cache_revision(context):
 
 
 def reset_file_header_cache():
-    """Clear the cached CSV header index."""
-    with _file_header_lock:
-        _file_header_cache.clear()
+    _file_header_cache.clear()
 
 
 def _file_header_cache_key(context):
-    """Return ``(path, revision)`` for caching CSV headers, or ``None``."""
     revision = context_cache_revision(context)
     if not revision:
         return None
     return "/".join(context.getPhysicalPath()), revision
 
 
-def _cache_get(key):
-    with _file_header_lock:
-        cached = _file_header_cache.get(key)
-        if cached is not None:
-            _file_header_cache.move_to_end(key)
-        return cached
-
-
-def _cache_put(key, headers):
-    with _file_header_lock:
-        _file_header_cache[key] = headers
-        _file_header_cache.move_to_end(key)
-        while len(_file_header_cache) > _FILE_HEADER_CACHE_MAX:
-            _file_header_cache.popitem(last=False)
-
-
 def _file_headers(context):
-    """Return the CSV column names allowed as filters for a File provider."""
     file_obj = getattr(aq_base(context), "file", None)
     if file_obj is None:
         return frozenset()
@@ -154,37 +170,22 @@ def _file_headers(context):
     if cache_key is None:
         return frozenset(read_csv_headers(file_obj))
 
-    cached = _cache_get(cache_key)
+    cached = _file_header_cache.get(cache_key)
     if cached is not None:
         return cached
 
     headers = frozenset(read_csv_headers(file_obj))
-    _cache_put(cache_key, headers)
+    _file_header_cache.put(cache_key, headers)
     return headers
 
 
 def _stored_data_query(context):
-    """Return the provider's stored ``data_query`` list if present."""
     stored = getattr(aq_base(context), "data_query", None)
     return list(stored) if stored else []
 
 
 def reset_warned_drops():
-    """Clear the per-process set of already-warned dropped filters."""
-    with _warned_drops_lock:
-        _warned_drops.clear()
-
-
-def _mark_warned(context_path, name):
-    """Record ``(context_path, name)`` and return True if it was not yet warned."""
-    key = (context_path, name)
-    with _warned_drops_lock:
-        if key in _warned_drops:
-            return False
-        _warned_drops[key] = True
-        while len(_warned_drops) > _WARNED_DROPS_MAX:
-            _warned_drops.popitem(last=False)
-        return True
+    _warned_drops.clear()
 
 
 def _is_expand_key(key):
@@ -231,7 +232,6 @@ def _partition_data_query(context, body_data_query, allowed_indexes):
 
 
 def _is_allowed_entry(key, value, indexes):
-    """Return True when a form entry is valid paging or targets an allowed index."""
     if key in CONTROL_KEYS:
         return parse_positive_int(value) is not None
     index, _, _ = parse_filter_key(key)
@@ -239,7 +239,6 @@ def _is_allowed_entry(key, value, indexes):
 
 
 def _is_allowed_discodata_entry(key, value, declared, has_db_version):
-    """Return True when a form entry is allowed for a Discodata provider."""
     if key == "db_version":
         return has_db_version and isinstance(value, str)
     return _is_allowed_entry(key, value, declared)
@@ -253,19 +252,13 @@ def _sort_list(values):
     return sorted(values, key=_json_sort_key)
 
 
-def _is_set_filter(op):
-    return op in SET_OPERATORS
-
-
 def _normalize_form_value(key, value):
     if key in CONTROL_KEYS:
         return parse_positive_int(value)
     _, op, _ = parse_filter_key(key)
-    if not _is_set_filter(op):
-        return value
-    if isinstance(value, list):
+    if isinstance(value, list) and (op is None or op in SET_OPERATORS):
         return _sort_list(value)
-    if op in ("in", "nin") and isinstance(value, str):
+    if isinstance(value, str) and op in SET_OPERATORS:
         return _sort_list(value.split(","))
     return value
 
@@ -275,35 +268,46 @@ def cache_identity(payload):
     form = payload.get("form") or {}
     data_query = payload.get("data_query") or []
     return {
-        "data_query": sorted(data_query, key=_json_sort_key),
+        "data_query": _sort_list(data_query),
         "form": {key: _normalize_form_value(key, form[key]) for key in sorted(form)},
     }
+
+
+def _canonicalize(context, merged, body_data_query, is_allowed, allowed_indexes):
+    form, dropped_form = _partition_form(merged, is_allowed)
+    data_query, dropped_rows = _partition_data_query(
+        context, body_data_query, allowed_indexes
+    )
+    return form, data_query, frozenset(dropped_form | dropped_rows)
 
 
 def _canonical_discodata(context, merged, body_data_query):
     raw = aq_base(context)
     declared = set(getParameters(getattr(raw, "parameters", None)) or ())
     has_db_version = "DB_VERSION" in (getattr(raw, "sql_query", None) or "")
-    form, dropped_form = _partition_form(
+    form, data_query, dropped = _canonicalize(
+        context,
         merged,
+        body_data_query,
         lambda key, value: _is_allowed_discodata_entry(
             key, value, declared, has_db_version
         ),
+        declared,
     )
     if has_db_version:
         form["db_version"] = form.get("db_version") or "latest"
-    data_query, dropped_rows = _partition_data_query(context, body_data_query, declared)
-    return form, data_query, frozenset(dropped_form | dropped_rows)
+    return form, data_query, dropped
 
 
 def _canonical_file(context, merged, body_data_query):
     headers = _file_headers(context)
-    form, dropped_form = _partition_form(
+    return _canonicalize(
+        context,
         merged,
+        body_data_query,
         lambda key, value: _is_allowed_entry(key, value, headers),
+        headers,
     )
-    data_query, dropped_rows = _partition_data_query(context, body_data_query, headers)
-    return form, data_query, frozenset(dropped_form | dropped_rows)
 
 
 def canonicalize_request(context, query_form=None, body_form=None, data_query=None):
@@ -313,20 +317,6 @@ def canonicalize_request(context, query_form=None, body_form=None, data_query=No
     if provider_kind(context) == "connector":
         return _canonical_discodata(context, merged, data_query)
     return _canonical_file(context, merged, data_query)
-
-
-def canonical_form(context, query_form=None, body_form=None, data_query=None):
-    """Return the allowed ``(form, data_query)`` pair for execution and payload.
-
-    Body form values override URL values. Discodata providers allow declared
-    parameters, pagination controls, and ``db_version`` when the SQL uses
-    ``DB_VERSION``. File providers allow CSV header columns and pagination
-    controls.
-    """
-    form, effective_query, _ = canonicalize_request(
-        context, query_form, body_form, data_query
-    )
-    return form, effective_query
 
 
 def _result_columns(context, results):
@@ -347,7 +337,7 @@ def log_dropped_names(context, context_path, dropped, results):
             context_path,
         )
     for name in sorted(dropped & columns):
-        if _mark_warned(context_path, name):
+        if _warned_drops.add_once((context_path, name)):
             logger.warning(
                 "connector-data dropped undeclared filter %s "
                 "matching a result column on %s",

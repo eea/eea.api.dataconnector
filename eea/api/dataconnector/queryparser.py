@@ -9,26 +9,37 @@ from zope.component import getUtility
 from zope.dottedname.resolve import resolve
 
 from eea.api.dataconnector.payload import (
-    canonical_form,
+    CONTROL_KEYS,
+    canonicalize_request,
     getParameters,
     parse_filter_key,
 )
 
 Row = namedtuple("Row", ["index", "values", "table", "collate"])
+_DISCODATA_CONTROL_KEYS = CONTROL_KEYS | frozenset(("db_version",))
+
+
+def _canonical_request(context, request):
+    body = json_body(request)
+    form, data_query, _ = canonicalize_request(
+        context, request.form, body.get("form", {}), body.get("data_query")
+    )
+    return form, data_query
+
+
+def _filter_rows(form, excluded_keys=CONTROL_KEYS):
+    return getDataQuery(
+        {key: value for key, value in form.items() if key not in excluded_keys}
+    )
 
 
 def parseQuery(context, request):
     """parse query"""
     reg = getUtility(IRegistry)
     conditions = []
-    body = json_body(request)
-    form, data_query = canonical_form(
-        context, request.form, body.get("form", {}), body.get("data_query")
-    )
+    form, data_query = _canonical_request(context, request)
     parameters = getParameters(context.parameters)
-    form_data_query = [
-        row for row in getDataQuery(form) if parameters and row.get("i") in parameters
-    ]
+    form_data_query = _filter_rows(form, _DISCODATA_CONTROL_KEYS)
     _data_query = mergeLists(data_query, form_data_query)
     db_version = form.get("db_version") or "latest"
     sql_parsed = getParsedSQLQuery(context, db_version)
@@ -154,11 +165,8 @@ def convertValue(value, dataType):
 
 def computeDataQuery(context, request):
     """compute data_query"""
-    body = json_body(request)
-    form, data_query = canonical_form(
-        context, request.form, body.get("form", {}), body.get("data_query")
-    )
-    form_data_query = getDataQuery(form)
+    form, data_query = _canonical_request(context, request)
+    form_data_query = _filter_rows(form)
     return form, mergeLists(data_query, form_data_query)
 
 

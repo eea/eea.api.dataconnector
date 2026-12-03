@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from zope.interface import alsoProvides
 
 from eea.api.dataconnector.interfaces import IConnectorDataProvider
-from eea.api.dataconnector.payload import canonical_form
+from eea.api.dataconnector.payload import canonicalize_request
 
 
 def _discodata_context(parameters=None, sql_query="SELECT * FROM tbl"):
@@ -16,14 +16,14 @@ def _discodata_context(parameters=None, sql_query="SELECT * FROM tbl"):
 
 
 class TestCanonicalForm(unittest.TestCase):
-    """Tests for canonical_form."""
+    """Tests for canonicalize_request."""
 
     def test_excludes_rest_expansion_parameters(self):
         ctx = _discodata_context(
             parameters=["facilityLocalId", "expander"],
             sql_query="SELECT * FROM db.DB_VERSION.tbl",
         )
-        form, data_query = canonical_form(
+        form, data_query, _ = canonicalize_request(
             ctx,
             {
                 "expand": "",
@@ -47,7 +47,7 @@ class TestCanonicalForm(unittest.TestCase):
             parameters=["facilityLocalId"],
             sql_query="SELECT * FROM db.DB_VERSION.tbl",
         )
-        form, data_query = canonical_form(
+        form, data_query, _ = canonicalize_request(
             ctx,
             {"facilityLocalId": "old", "db_version": "v1"},
             {
@@ -61,8 +61,8 @@ class TestCanonicalForm(unittest.TestCase):
 
     def test_omitted_and_empty_db_version_mean_latest_when_placeholder_present(self):
         ctx = _discodata_context(sql_query="SELECT * FROM db.DB_VERSION.tbl")
-        self.assertEqual(canonical_form(ctx, {})[0], {"db_version": "latest"})
+        self.assertEqual(canonicalize_request(ctx, {})[0], {"db_version": "latest"})
         self.assertEqual(
-            canonical_form(ctx, {"db_version": ""})[0],
+            canonicalize_request(ctx, {"db_version": ""})[0],
             {"db_version": "latest"},
         )

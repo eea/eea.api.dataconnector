@@ -29,7 +29,7 @@ from eea.api.dataconnector.interfaces import (
 from eea.api.dataconnector.payload import (
     cache_identity,
     canonicalize_request,
-    context_cache_revision as _context_cache_revision,
+    context_cache_revision,
     log_dropped_names,
     provider_kind,
 )
@@ -218,7 +218,7 @@ class ConnectorData:
 
         context_path = "/".join(self.context.getPhysicalPath())
         payload_hash = self._payload_hash(payload)
-        context_revision = _context_cache_revision(self.context)
+        context_revision = context_cache_revision(self.context)
         data = self._expand_connector_data(
             context_path,
             payload_hash,

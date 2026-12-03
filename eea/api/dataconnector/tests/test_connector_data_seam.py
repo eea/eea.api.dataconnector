@@ -975,6 +975,16 @@ class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
         )
         self.assertEqual(merged_paged["payload"]["form"], {"p": "3", "nrOfHits": 1})
 
+    def test_file_paging_keys_do_not_filter_matching_csv_column(self):
+        ctx = _file_provider(b"p,value\nA,10\nB,20\nC,30\n", path="/site/file-col-p")
+
+        resp = connector_data_response(ctx, _get_request({"p": "1", "nrOfHits": "2"}))
+
+        self.assertEqual(
+            resp["data"]["results"], {"p": ["A", "B"], "value": ["10", "20"]}
+        )
+        self.assertEqual(resp["payload"]["form"], {"p": "1", "nrOfHits": "2"})
+
     def test_file_string_and_int_paging_share_cache_entry(self):
         ctx = _file_provider(b"country,value\nDE,10\nFR,20\nES,30\n")
 
