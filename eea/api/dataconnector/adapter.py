@@ -29,12 +29,17 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CONNECT_TIMEOUT = 5.0
 DEFAULT_READ_TIMEOUT = 30.0
+_LOG_DETAIL_LIMIT = 300
 
 
-def _log_transport_failure(reason, started, endpoint, err):
-    """Log one transport failure with the time it took."""
+def _log_failure(reason, elapsed, endpoint, detail):
+    """Log one upstream failure with its elapsed time and a bounded detail."""
     logger.error(
-        "%s after %.3fs on %s: %s", reason, time.monotonic() - started, endpoint, err
+        "%s after %.3fs on %s: %s",
+        reason,
+        elapsed,
+        endpoint,
+        str(detail or "")[:_LOG_DETAIL_LIMIT],
     )
 
 
@@ -159,7 +164,7 @@ class DataProviderForConnectors:
                     if error is GatewayTimeout
                     else "Discodata request failed"
                 )
-                _log_transport_failure(reason, started, endpoint, err)
+                _log_failure(reason, time.monotonic() - started, endpoint, err)
                 _trip(endpoint, identity, endpoint_wide, error)
                 raise error(f"{reason} on {endpoint}") from err
 
@@ -171,32 +176,26 @@ class DataProviderForConnectors:
 
         elapsed = time.monotonic() - started
         if not 200 <= req.status_code < 300:
-            logger.error(
-                "Discodata answered HTTP %s after %.3fs on %s: %s",
-                req.status_code,
+            _log_failure(
+                f"Discodata answered HTTP {req.status_code}",
                 elapsed,
                 endpoint,
-                (req.text or "")[:300],
+                req.text,
             )
             raise BadGateway(f"Discodata answered HTTP {req.status_code} on {endpoint}")
 
         try:
             payload = req.json()
         except ValueError as err:
-            logger.error(
-                "Discodata returned invalid JSON after %.3fs on %s: %s",
-                elapsed,
-                endpoint,
-                (req.text or "")[:300],
-            )
+            _log_failure("Discodata returned invalid JSON", elapsed, endpoint, req.text)
             raise BadGateway(f"Discodata returned invalid JSON on {endpoint}") from err
 
         if not isinstance(payload, dict):
-            logger.error(
-                "Discodata returned a payload of type %s after %.3fs on %s",
-                type(payload).__name__,
+            _log_failure(
+                "Discodata returned an unusable payload",
                 elapsed,
                 endpoint,
+                type(payload).__name__,
             )
             raise BadGateway(f"Discodata returned an unusable payload on {endpoint}")
 
@@ -217,8 +216,8 @@ class DataProviderForConnectors:
         if not isinstance(raw_rows, list) or not all(
             isinstance(row, dict) for row in raw_rows
         ):
-            logger.error(
-                "Discodata returned unusable results after %.3fs on %s: %s",
+            _log_failure(
+                "Discodata returned unusable results",
                 elapsed,
                 endpoint,
                 type(raw_rows).__name__,
