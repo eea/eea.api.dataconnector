@@ -54,28 +54,30 @@ def _query_identity(sql_query, form):
     return json.dumps([sql_query, _paging(form, "p"), _paging(form, "nrOfHits")])
 
 
-def _body_phase_error(err):
-    """Return the error class of a post-connect failure, or ``None`` if connect failed.
+_BODY_ERRORS = (
+    requests.exceptions.ChunkedEncodingError,
+    requests.exceptions.ContentDecodingError,
+)
 
-    ``requests`` raises ``ChunkedEncodingError``/``ContentDecodingError`` for a
-    truncated or corrupt body, ``ConnectionError(ReadTimeoutError)`` for a
-    stalled body, and ``ConnectionError(ProtocolError)`` for an exchange aborted
-    after the request went out. Return ``None`` when the connection failed.
-    """
-    body_errors = (
-        requests.exceptions.ChunkedEncodingError,
-        requests.exceptions.ContentDecodingError,
-    )
-    if isinstance(err, body_errors):
-        return BadGateway
+
+def _classify(err):
+    """Return ``(endpoint_wide, error_cls)``: only failed connects trip the endpoint."""
     cause = err.args[0] if err.args else None
-    if isinstance(err, requests.ConnectionError) and isinstance(
-        cause, ReadTimeoutError
-    ):
-        return GatewayTimeout
-    if isinstance(err, requests.ConnectionError) and isinstance(cause, ProtocolError):
-        return BadGateway
-    return None
+    if isinstance(err, requests.ConnectTimeout):
+        return True, GatewayTimeout
+    if isinstance(err, requests.Timeout) or isinstance(cause, ReadTimeoutError):
+        return False, GatewayTimeout
+    if isinstance(err, _BODY_ERRORS) or isinstance(cause, ProtocolError):
+        return False, BadGateway
+    return True, BadGateway
+
+
+def _trip(endpoint, identity, endpoint_wide, error):
+    if endpoint_wide:
+        breaker.trip_endpoint(endpoint, error)
+        return
+    breaker.record_endpoint(endpoint)
+    breaker.trip_query(endpoint, identity, error)
 
 
 def _get_discodata_timeouts():
@@ -150,27 +152,16 @@ class DataProviderForConnectors:
                     data,
                     timeout=(connect_timeout, read_timeout),
                 )
-            except requests.ConnectTimeout as err:
-                _log_transport_failure("Discodata timeout", started, endpoint, err)
-                breaker.trip_endpoint(endpoint, GatewayTimeout)
-                raise GatewayTimeout(f"Discodata did not answer on {endpoint}") from err
-            except requests.Timeout as err:
-                _log_transport_failure("Discodata timeout", started, endpoint, err)
-                breaker.record_endpoint(endpoint)
-                breaker.trip_query(endpoint, identity)
-                raise GatewayTimeout(f"Discodata did not answer on {endpoint}") from err
             except requests.RequestException as err:
-                error = _body_phase_error(err)
-                if error is None:
-                    _log_transport_failure(
-                        "Discodata request failed", started, endpoint, err
-                    )
-                    breaker.trip_endpoint(endpoint)
-                    raise BadGateway(f"Discodata request failed on {endpoint}") from err
-                _log_transport_failure("Discodata body failed", started, endpoint, err)
-                breaker.record_endpoint(endpoint)
-                breaker.trip_query(endpoint, identity, error)
-                raise error(f"Discodata body failed on {endpoint}") from err
+                endpoint_wide, error = _classify(err)
+                reason = (
+                    "Discodata timeout"
+                    if error is GatewayTimeout
+                    else "Discodata request failed"
+                )
+                _log_transport_failure(reason, started, endpoint, err)
+                _trip(endpoint, identity, endpoint_wide, error)
+                raise error(f"{reason} on {endpoint}") from err
 
             breaker.record_endpoint(endpoint)
             if req.status_code >= 500:
