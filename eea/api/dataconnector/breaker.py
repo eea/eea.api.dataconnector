@@ -43,6 +43,10 @@ def _query_key(endpoint_url, identity):
     return f"{endpoint_url}|{digest}"
 
 
+def _query_label(endpoint_url):
+    return f"{endpoint_url} query"
+
+
 def _open_for(store, key):
     """Return ``(remaining, error, probing)`` while a circuit must fail fast."""
     entry = store.get(key)
@@ -115,7 +119,7 @@ def guard(endpoint_url, identity):
     with _lock:
         for store, store_key, label in (
             (_endpoint_circuits, endpoint_url, endpoint_url),
-            (_query_circuits, key, f"{endpoint_url} query"),
+            (_query_circuits, key, _query_label(endpoint_url)),
         ):
             remaining, error, probing = _open_for(store, store_key)
             if remaining:
@@ -137,19 +141,28 @@ def trip_endpoint(endpoint_url, error=BadGateway):
 def trip_query(endpoint_url, identity, error=GatewayTimeout):
     """Open the circuit of one statement for a cooldown."""
     key = _query_key(endpoint_url, identity)
-    _trip(_query_circuits, key, f"{endpoint_url} query", error)
+    _trip(_query_circuits, key, _query_label(endpoint_url), error)
+
+
+def _close(store, key, label):
+    with _lock:
+        closed = store.pop(key, None) is not None
+    if closed:
+        logger.info("Discodata circuit closed for %s", label)
 
 
 def record_endpoint(endpoint_url):
     """Close the endpoint circuit: the failure was not the connection."""
-    with _lock:
-        _endpoint_circuits.pop(endpoint_url, None)
+    _close(_endpoint_circuits, endpoint_url, endpoint_url)
 
 
 def record_success(endpoint_url, identity):
     """Close the circuit of this statement after a non-5xx answer."""
-    with _lock:
-        _query_circuits.pop(_query_key(endpoint_url, identity), None)
+    _close(
+        _query_circuits,
+        _query_key(endpoint_url, identity),
+        _query_label(endpoint_url),
+    )
 
 
 def reset():

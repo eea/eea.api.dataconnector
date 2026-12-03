@@ -81,7 +81,9 @@ HTTP 5xx answers and bodies that stall or truncate. Filters stay out of the key,
 so every virtual page and filter variant of a statement shares a circuit. An
 open circuit fails fast for ``DISCODATA_CIRCUIT_COOLDOWN`` seconds (15.0 by
 default, ``0`` disables it); after that one request probes the upstream while
-the rest keep failing fast, and an answer closes the circuit of its call. A 4xx
+the rest keep failing fast, and an answer closes the circuit of its call. Each
+probe slot is held for up to 120 seconds (fixed, independent of
+``DISCODATA_READ_TIMEOUT``), after which another request may probe. A 4xx
 answer, invalid JSON and ``{"errors": ...}`` never open one. Breaker state is
 per worker process while the connector data cache is shared.
 

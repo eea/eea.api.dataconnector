@@ -488,6 +488,38 @@ class ProbeLogTest(ProviderTestBase):
 
         self.assertEqual(records, [])
 
+    def test_closing_logs_info_only_when_circuit_was_open(self):
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        logger = logging.getLogger("eea.api.dataconnector.breaker")
+        previous_level = logger.level
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+        self.addCleanup(logger.setLevel, previous_level)
+        self.addCleanup(logger.removeHandler, handler)
+
+        breaker.record_endpoint(self.endpoint)
+        breaker.record_success(self.endpoint, "id")
+        self.assertEqual(records, [])
+
+        breaker.trip_endpoint(self.endpoint)
+        breaker.trip_query(self.endpoint, "id")
+        records.clear()
+
+        breaker.record_endpoint(self.endpoint)
+        breaker.record_endpoint(self.endpoint)
+        breaker.record_success(self.endpoint, "id")
+        breaker.record_success(self.endpoint, "id")
+
+        self.assertEqual(
+            [(r.levelno, r.getMessage()) for r in records],
+            [
+                (logging.INFO, f"Discodata circuit closed for {self.endpoint}"),
+                (logging.INFO, f"Discodata circuit closed for {self.endpoint} query"),
+            ],
+        )
+
 
 class QueryIdentityTest(unittest.TestCase):
     """The breaker identity normalizes paging the way Discodata receives it."""
