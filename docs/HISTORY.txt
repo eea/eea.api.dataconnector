@@ -37,8 +37,9 @@ Changelog
   ``@@download-provider-data`` xlsx export, so they match what the charts
   show - refs #310348
   [razvanMiu]
-* Fix: A repeated ``db_version`` request parameter no longer answers 500; a
-  non-string value is ignored and ``latest`` is used - refs #310348
+* Fix: ``db_version`` is accepted only as a single identifier token (letters,
+  digits, underscore); non-string, repeated, and other invalid values no
+  longer answer 500 and fall back to ``latest`` - refs #310348
   [razvanMiu]
 * Fix: Discodata requests use a 5.0s connect and 30.0s read timeout, tuned by
   ``DISCODATA_CONNECT_TIMEOUT``, ``DISCODATA_READ_TIMEOUT`` and

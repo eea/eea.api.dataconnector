@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 
 from Acquisition import aq_base
 
@@ -14,6 +15,7 @@ logger = logging.getLogger(__name__)
 CONTROL_KEYS = frozenset(("p", "nrOfHits"))
 SET_OPERATORS = frozenset(("in", "nin"))
 
+_DB_VERSION_RE = re.compile(r"[A-Za-z0-9_]+")
 _WARNED_DROPS_MAX = 2048
 _warned_drops = BoundedCache(_WARNED_DROPS_MAX)
 
@@ -77,9 +79,13 @@ def _is_allowed_entry(key, value, indexes):
     return index in indexes
 
 
+def _is_valid_db_version(value):
+    return isinstance(value, str) and bool(_DB_VERSION_RE.fullmatch(value))
+
+
 def _is_allowed_discodata_entry(key, value, declared, has_db_version):
     if key == "db_version":
-        return has_db_version and isinstance(value, str)
+        return has_db_version and _is_valid_db_version(value)
     return _is_allowed_entry(key, value, declared)
 
 
