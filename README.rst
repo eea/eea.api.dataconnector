@@ -36,12 +36,12 @@ Connector-data response contract
 ================================
 
 Successful ``@connector-data`` responses expose provider data as an object with
-``results`` and ``metadata`` fields. ``results`` is an empty array when no rows
-exist; ``metadata`` remains an object and may contain provider information such
-as ``readme``. The minimal empty shape is::
+``results`` and ``metadata`` fields. ``results`` is an object keyed by column and
+is ``{}`` when no rows exist; ``metadata`` remains an object and may contain
+provider information such as ``readme``. The minimal empty shape is::
 
     {
-      "results": [],
+      "results": {},
       "metadata": {}
     }
 
@@ -61,6 +61,31 @@ Expanded connector data is memoized by provider path, request identity, and
 provider content revision. Editing a provider configuration or replacing its
 file therefore changes the cache identity immediately. Changes in external SQL
 data are bounded by the global ``CACHE_TTL`` configured by ``eea.volto.policy``.
+
+Discodata provider
+==================
+
+Connectors post the parsed SQL to ``endpoint_url`` with a 5.0s connect and
+30.0s read timeout, tuned by ``DISCODATA_CONNECT_TIMEOUT``,
+``DISCODATA_READ_TIMEOUT`` and ``DISCODATA_TIMEOUT``; a value that is not a
+positive finite number is ignored. A failure answers 502 and a timeout 504, and
+neither is cached. An ``{"errors": ...}`` answer stays 200, has empty
+``results`` and is cached like a successful one.
+
+The read timeout applies to each socket read, not to the whole exchange, so a
+large or slowly delivered answer is not bounded by it.
+
+Two circuit breakers bound the shared service: one per endpoint for requests
+that could not connect, and one per statement and paging for read timeouts,
+HTTP 5xx answers and bodies that stall or truncate. Filters stay out of the key,
+so every virtual page and filter variant of a statement shares a circuit. An
+open circuit fails fast for ``DISCODATA_CIRCUIT_COOLDOWN`` seconds (15.0 by
+default, ``0`` disables it); after that one request probes the upstream while
+the rest keep failing fast, and an answer closes the circuit of its call. Each
+probe slot is held for up to 120 seconds (fixed, independent of
+``DISCODATA_READ_TIMEOUT``), after which another request may probe. A 4xx
+answer, invalid JSON and ``{"errors": ...}`` never open one. Breaker state is
+per worker process while the connector data cache is shared.
 
 Install
 =======
