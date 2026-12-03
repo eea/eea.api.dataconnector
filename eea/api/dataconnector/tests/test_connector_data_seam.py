@@ -923,6 +923,34 @@ class TestFileCsvAllowList(ConnectorDataSeamBase):
         self.assertEqual(resp["data"]["results"], {})
         self.assertEqual(resp["payload"]["form"], {})
 
+    def test_file_skips_blank_csv_lines(self):
+        ctx = _file_provider(
+            b"country,value\nDE,10\n\nFR,20\n\n", path="/site/file-blanks"
+        )
+
+        bare = connector_data_response(ctx, _get_request())
+        filtered = connector_data_response(ctx, _get_request({"country": "FR"}))
+
+        self.assertEqual(
+            bare["data"]["results"], {"country": ["DE", "FR"], "value": ["10", "20"]}
+        )
+        self.assertEqual(
+            filtered["data"]["results"], {"country": ["FR"], "value": ["20"]}
+        )
+        self.assertEqual(filtered["payload"]["form"], {"country": "FR"})
+
+    def test_file_skips_leading_blank_line_before_header(self):
+        ctx = _file_provider(
+            b"\ncountry,value\nDE,10\nFR,20\n", path="/site/file-leading-blank"
+        )
+
+        filtered = connector_data_response(ctx, _get_request({"country": "FR"}))
+
+        self.assertEqual(
+            filtered["data"]["results"], {"country": ["FR"], "value": ["20"]}
+        )
+        self.assertEqual(filtered["payload"]["form"], {"country": "FR"})
+
 
 class TestPaginationAndPagingNormalization(ConnectorDataSeamBase):
     """Verify merged pagination and positive-int normalization."""

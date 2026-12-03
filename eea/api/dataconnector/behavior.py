@@ -9,7 +9,7 @@ from zope.component import adapter
 from zope.interface import implementer
 from zope.publisher.interfaces.browser import IBrowserRequest
 
-from eea.api.dataconnector.io_csv import open_csv_reader
+from eea.api.dataconnector.io_csv import iter_csv_rows
 from eea.api.dataconnector.queryfilter import filteredData
 from eea.api.dataconnector.queryparser import computeDataQuery
 from eea.api.dataconnector.utils import parse_positive_int
@@ -65,11 +65,10 @@ class DataProviderForFiles:
 
     def fileToJson(self, file):
         """Convert binary file data to JSON"""
-        reader = open_csv_reader(file)
-        if reader is None:
+        rows = iter_csv_rows(file)
+        if rows is None:
             return None
         try:
-            rows = iter(reader)
             headers = next(rows, None)
             if headers is None:
                 return []

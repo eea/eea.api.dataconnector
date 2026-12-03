@@ -71,13 +71,21 @@ def open_csv_reader(file_obj):
     return CsvReader(StringIO(text))
 
 
-def read_csv_headers(file_obj):
-    """Return the non-empty header column names for a CSV file object."""
+def iter_csv_rows(file_obj):
+    """Return an iterator of non-empty CSV rows, or None when unreadable."""
     reader = open_csv_reader(file_obj)
     if reader is None:
+        return None
+    return (row for row in reader if row)
+
+
+def read_csv_headers(file_obj):
+    """Return the non-empty header column names for a CSV file object."""
+    rows = iter_csv_rows(file_obj)
+    if rows is None:
         return ()
     try:
-        header_row = next(iter(reader), None)
+        header_row = next(rows, None)
     except csv.Error:
         return ()
     if not header_row:
