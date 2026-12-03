@@ -164,13 +164,11 @@ class ProviderTestBase(unittest.TestCase):
 
 
 class BodyPhaseFailureTest(ProviderTestBase):
-    """A failure while the body downloads belongs to one query, not the endpoint.
+    """A failure after connecting belongs to one query, not the endpoint.
 
-    ``requests`` downloads the body inside ``requests.post`` and re-raises a
-    read timeout there as ``requests.ConnectionError``, and a truncated body as
-    ``requests.exceptions.ChunkedEncodingError``. Neither is a
-    ``requests.Timeout``, so both currently land in the generic transport
-    branch: 502 and an endpoint-wide breaker.
+    A body that stalls raises ``GatewayTimeout`` and a truncated body or
+    aborted exchange raises ``BadGateway``; each opens only the statement's
+    circuit.
     """
 
     env: ClassVar[dict] = {
@@ -224,10 +222,8 @@ class BodyPhaseFailureTest(ProviderTestBase):
 class ClientParametersTest(ProviderTestBase):
     """Pagination sent by one anonymous client must not close a connector.
 
-    ``nrOfHits`` and ``p`` come from the request and are forwarded to
-    Discodata unchanged, while the query breaker key only covers the stored
-    ``sql_query``. One oversized page therefore opens the circuit for every
-    visitor of the same connector on that worker.
+    The query breaker identity includes ``p`` and ``nrOfHits``, so an
+    oversized page opens only its own circuit and leaves regular pages open.
     """
 
     endpoint = "https://discodata.example.com/sql"
@@ -508,11 +504,7 @@ class QueryIdentityTest(unittest.TestCase):
 
 
 class BreakerKillSwitchTest(ProviderTestBase):
-    """Operations can switch the breakers off without a release.
-
-    ``DISCODATA_CIRCUIT_COOLDOWN=0`` is rejected today and falls back to 15
-    seconds, so a misbehaving breaker can only be removed by a revert.
-    """
+    """``DISCODATA_CIRCUIT_COOLDOWN=0`` disables the breakers."""
 
     endpoint = "https://discodata.example.com/sql"
     env: ClassVar[dict] = {"DISCODATA_CIRCUIT_COOLDOWN": "0"}
