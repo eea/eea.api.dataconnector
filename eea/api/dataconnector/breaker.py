@@ -44,19 +44,22 @@ def _query_key(endpoint_url, identity):
 
 
 def _open_for(store, key):
-    """Return the remaining seconds and error while a circuit must fail fast."""
+    """Return ``(remaining, error, probing)`` while a circuit must fail fast."""
     entry = store.get(key)
     if entry is None:
-        return 0.0, None
+        return 0.0, None, False
     deadline, error, probe = entry
-    now = monotonic()
-    if probe is not None:
-        if probe[1] > now:
-            return probe[1] - now, error
-        return 0.0, None
-    if deadline > now:
-        return deadline - now, error
-    return 0.0, None
+    until = deadline if probe is None else probe[1]
+    remaining = until - monotonic()
+    if remaining <= 0:
+        return 0.0, None, False
+    return remaining, error, probe is not None
+
+
+def _open_message(label, remaining, probing):
+    if probing:
+        return f"Discodata probe in flight on {label}, retry shortly"
+    return f"Discodata circuit open for {label}, retry in {remaining:.1f}s"
 
 
 def _claim(store, key, token):
@@ -110,17 +113,13 @@ def guard(endpoint_url, identity):
     key = _query_key(endpoint_url, identity)
     token = object()
     with _lock:
-        remaining, error = _open_for(_endpoint_circuits, endpoint_url)
-        if remaining:
-            raise error(
-                f"Discodata circuit open for {endpoint_url}, retry in {remaining:.1f}s"
-            )
-        remaining, error = _open_for(_query_circuits, key)
-        if remaining:
-            raise error(
-                f"Discodata circuit open for {endpoint_url} query, "
-                f"retry in {remaining:.1f}s"
-            )
+        for store, store_key, label in (
+            (_endpoint_circuits, endpoint_url, endpoint_url),
+            (_query_circuits, key, f"{endpoint_url} query"),
+        ):
+            remaining, error, probing = _open_for(store, store_key)
+            if remaining:
+                raise error(_open_message(label, remaining, probing))
         _claim(_endpoint_circuits, endpoint_url, token)
         _claim(_query_circuits, key, token)
     try:

@@ -382,6 +382,26 @@ class ProbeHoldTest(ProviderTestBase):
 
         self.assertEqual(upstream_calls, [self.endpoint])
 
+    def test_request_during_probe_reports_probe_in_flight(self):
+        identity = _query_identity(SLOW_SQL, {})
+        key = breaker._query_key(self.endpoint, identity)
+        now = time.monotonic()
+        breaker._query_circuits[key] = (
+            now - 1.0,
+            GatewayTimeout,
+            (object(), now + 120.0),
+        )
+
+        with self.assertRaises(GatewayTimeout) as caught:
+            _ = self._provider(self.endpoint).provided_data
+
+        message = str(caught.exception)
+        self.assertIn(
+            f"probe in flight on {self.endpoint} query, retry shortly",
+            message,
+        )
+        self.assertNotIn("120", message)
+
 
 class ProbeOwnershipTest(ProviderTestBase):
     """A call blocked by its statement must not consume the endpoint probe."""
