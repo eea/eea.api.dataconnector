@@ -2,7 +2,7 @@
 
 import re
 
-from Acquisition import aq_base, aq_inner, aq_parent
+from Acquisition import aq_base
 
 FILTER_OPERATORS = (
     "gt",
@@ -55,18 +55,9 @@ def getParameters(params_expression):
     return parameters
 
 
-def _is_virtual_context(context):
-    return bool(getattr(aq_base(context), "is_virtual", False))
-
-
 def virtual_id_parameter(context):
-    """Return ``virtual_id_parameter`` from context or its parent on virtual pages."""
-    param = getattr(aq_base(context), "virtual_id_parameter", None)
-    if not param and _is_virtual_context(context):
-        parent = aq_parent(aq_inner(context))
-        if parent is not None:
-            param = getattr(aq_base(parent), "virtual_id_parameter", None)
-    return param if isinstance(param, str) and param else None
+    """Return ``virtual_id_parameter`` declared on the context, if any."""
+    return getattr(aq_base(context), "virtual_id_parameter", None) or None
 
 
 def effective_parameters(context):
@@ -81,7 +72,7 @@ def effective_parameters(context):
 def effective_required_parameters(context):
     """Return required parameters, making ``virtual_id_parameter`` required on virtual pages."""
     required = list(getattr(aq_base(context), "required_parameters", None) or ())
-    if _is_virtual_context(context):
+    if getattr(aq_base(context), "is_virtual", False):
         virtual_param = virtual_id_parameter(context)
         if virtual_param and virtual_param not in required:
             required.append(virtual_param)
