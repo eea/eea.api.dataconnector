@@ -3,6 +3,12 @@ Changelog
 
 13.1-dev0 - (unreleased)
 ---------------------------
+* Feature: Treat a virtual container's ``virtual_id_parameter`` as an
+  implicitly declared parameter for SQL filtering and the ``@connector-data``
+  cache key (with explicit ``table*param`` declarations winning), and require
+  it on virtual pages while keeping it optional on the container itself -
+  refs #310349
+  [eea]
 * Fix: Allow-list ``@connector-data`` request parameters per provider type
   (declared ``parameters``, ``p``, ``nrOfHits``, and conditional
   ``db_version`` for Discodata; CSV header columns, ``p``, and ``nrOfHits``

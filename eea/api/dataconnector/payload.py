@@ -6,7 +6,7 @@ import re
 
 from Acquisition import aq_base
 
-from eea.api.dataconnector.filterkeys import getParameters, parse_filter_key
+from eea.api.dataconnector.filterkeys import effective_parameters, parse_filter_key
 from eea.api.dataconnector.providers import file_headers, provider_kind
 from eea.api.dataconnector.utils import BoundedCache, parse_positive_int
 
@@ -128,7 +128,7 @@ def _canonicalize(context, merged, body_data_query, is_allowed, allowed_indexes)
 
 def _canonical_discodata(context, merged, body_data_query):
     raw = aq_base(context)
-    declared = set(getParameters(getattr(raw, "parameters", None)) or ())
+    declared = set(effective_parameters(context))
     has_db_version = "DB_VERSION" in (getattr(raw, "sql_query", None) or "")
     form, data_query, dropped = _canonicalize(
         context,
