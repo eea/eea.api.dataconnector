@@ -3,6 +3,11 @@ Changelog
 
 13.1-dev0 - (unreleased)
 ---------------------------
+* Feature: Add public ``distinct_column_values`` helper in
+  ``eea.api.dataconnector.adapter`` to fetch paged distinct column values from
+  a connector's SQL reusing Discodata timeouts and circuit breakers -
+  refs #310349
+  [eea]
 * Feature: Treat a virtual container's ``virtual_id_parameter`` as an
   implicitly declared parameter for SQL filtering and the ``@connector-data``
   cache key (with explicit ``table*param`` declarations winning), and require

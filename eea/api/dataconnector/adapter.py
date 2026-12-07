@@ -7,29 +7,35 @@ import time
 
 import requests
 from mo_sql_parsing import format as sql_format
+from plone.restapi.types.adapters import DefaultJsonSchemaProvider
+from plone.restapi.types.interfaces import IJsonSchemaProvider
 from urllib3.exceptions import ProtocolError, ReadTimeoutError
 from zope.component import adapter
-from zope.interface import implementer
-from zope.interface import Interface
-from zope.schema.interfaces import IField
+from zope.interface import Interface, implementer
 from zope.publisher.interfaces.browser import IBrowserRequest
-from plone.restapi.types.interfaces import IJsonSchemaProvider
-from plone.restapi.types.adapters import DefaultJsonSchemaProvider
+from zope.schema.interfaces import IField
+
+from eea.api.dataconnector import breaker
+from eea.api.dataconnector.exceptions import (
+    BadGateway,
+    GatewayTimeout,
+    TooManyValuesError,
+)
+from eea.api.dataconnector.filterkeys import effective_parameters
 from eea.api.dataconnector.interfaces import (
     IConnectorDataProvider,
     IDataProvider,
 )
 from eea.api.dataconnector.payload import CONTROL_KEYS
-from eea.api.dataconnector.utils import parse_positive_float, parse_positive_int, timing
-from eea.api.dataconnector.queryparser import parseQuery
 from eea.api.dataconnector.queryfilter import filteredData
-from eea.api.dataconnector import breaker
-from eea.api.dataconnector.exceptions import BadGateway, GatewayTimeout
+from eea.api.dataconnector.queryparser import combine, getParsedSQLQuery, parseQuery
+from eea.api.dataconnector.utils import parse_positive_float, parse_positive_int, timing
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONNECT_TIMEOUT = 5.0
 DEFAULT_READ_TIMEOUT = 30.0
+DEFAULT_DISTINCT_PAGE_SIZE = 10000
 _LOG_DETAIL_LIMIT = 300
 
 
@@ -185,6 +191,127 @@ def _rows(req, elapsed, endpoint):
     return raw_rows
 
 
+def _format_sql(query):
+    formatted = sql_format(query)
+    if " <> " in formatted:
+        formatted = formatted.replace(" <> ", " != ")
+    return formatted
+
+
+def _distinct_page_size(page_size=None):
+    if page_size is not None:
+        parsed = parse_positive_int(page_size)
+        if parsed is None:
+            raise ValueError(f"Invalid page_size: {page_size!r}")
+        return parsed
+    return (
+        parse_positive_int(os.environ.get("DISCODATA_DISTINCT_PAGE_SIZE"))
+        or DEFAULT_DISTINCT_PAGE_SIZE
+    )
+
+
+def _select_items(parsed):
+    raw = parsed.get("select") or parsed.get("select_distinct")
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        return [raw]
+    return []
+
+
+def _build_distinct_sql(context, column, db_version="latest"):
+    sql_query = getattr(context, "sql_query", None)
+    if not sql_query or not sql_query.strip():
+        raise ValueError("Connector has no sql_query configured")
+    if not column or not isinstance(column, str):
+        raise ValueError("Column name is required")
+
+    try:
+        parsed = getParsedSQLQuery(context, db_version)
+    except Exception as err:
+        raise ValueError(f"Could not parse connector SQL: {err}") from err
+
+    if "select" in parsed or "select_distinct" in parsed:
+        table = effective_parameters(context).get(column) or ""
+        col_expr = combine(table, column)
+        alias = None
+        for item in _select_items(parsed):
+            if isinstance(item, dict) and item.get("name") == column:
+                col_expr = item["value"]
+                alias = column
+                break
+        for key in ("select", "select_distinct", "top", "limit", "offset"):
+            parsed.pop(key, None)
+        select_spec = {"value": col_expr}
+        if alias:
+            select_spec["name"] = alias
+        parsed["select_distinct"] = select_spec
+        parsed["orderby"] = {"value": col_expr}
+        return _format_sql(parsed)
+
+    parsed.pop("orderby", None)
+    return _format_sql(
+        {
+            "select_distinct": {"value": column},
+            "from": {"value": parsed, "name": "_distinct_src"},
+            "orderby": {"value": column},
+        }
+    )
+
+
+def distinct_column_values(
+    context, column, *, page_size=None, max_values=None, db_version="latest"
+):
+    """Return sorted distinct non-empty string values of ``column`` for a connector.
+
+    Runs the connector's unfiltered SQL reduced to ``SELECT DISTINCT`` and
+    paged until a short page, reusing the Discodata timeouts and breakers.
+    Raises on transport errors, non-2xx, malformed answers, Discodata error
+    answers, empty results, or exceeding ``max_values``.
+    """
+    endpoint = getattr(context, "endpoint_url", None)
+    if not endpoint:
+        raise ValueError("Connector has no endpoint_url configured")
+    size = _distinct_page_size(page_size)
+    if max_values is not None and parse_positive_int(max_values) is None:
+        raise ValueError(f"Invalid max_values: {max_values!r}")
+
+    formatted_query = _build_distinct_sql(context, column, db_version=db_version)
+    values = set()
+    page = 1
+
+    while True:
+        data = {"query": formatted_query, "p": page, "nrOfHits": size}
+        identity = _query_identity(formatted_query, data)
+        req, elapsed = _post(endpoint, identity, data)
+        rows = _rows(req, elapsed, endpoint)
+        if rows is None:
+            raise BadGateway(f"Discodata reported errors on {endpoint}")
+
+        before = len(values)
+        for row in rows:
+            raw = row.get(column)
+            if raw is None:
+                continue
+            value = str(raw)
+            if not value:
+                continue
+            values.add(value)
+            if max_values is not None and len(values) > max_values:
+                raise TooManyValuesError(
+                    f"Distinct values for {column!r} exceeded cap of {max_values}"
+                )
+
+        if len(rows) < size or (before > 0 and len(values) == before):
+            break
+        page += 1
+
+    if not values:
+        raise BadGateway(f"Discodata returned no values for {column!r} on {endpoint}")
+
+    return sorted(values)
+
+
 @adapter(IConnectorDataProvider, IBrowserRequest)
 @implementer(IDataProvider)
 class DataProviderForConnectors:
@@ -220,11 +347,7 @@ class DataProviderForConnectors:
         elif len(conditions) == 1:
             query["where"] = conditions[0]
 
-        formatted_query = sql_format(query)
-        if " <> " in formatted_query:
-            formatted_query = formatted_query.replace(" <> ", " != ")
-
-        data["query"] = formatted_query
+        data["query"] = _format_sql(query)
 
         for key in sorted(CONTROL_KEYS):
             value = _paging(form, key)
