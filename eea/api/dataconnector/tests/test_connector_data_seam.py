@@ -128,6 +128,7 @@ def _discodata_provider(
     readme="",
     endpoint_url=ENDPOINT,
     modified="2026-12-01T00:00:00Z",
+    virtual_id_parameter=None,
     is_virtual=False,
     parent=None,
 ):
@@ -141,6 +142,8 @@ def _discodata_provider(
     ctx.readme = readme
     ctx.endpoint_url = endpoint_url
     ctx.modified = lambda: modified
+    if virtual_id_parameter is not None:
+        ctx.virtual_id_parameter = virtual_id_parameter
     if parent is not None:
         return ctx.__of__(parent)
     return ctx
@@ -1887,17 +1890,18 @@ class TestImplicitVirtualIdParameter(ConnectorDataSeamBase):
         }
 
     def test_virtual_page_filters_and_caches_with_undeclared_virtual_id_parameter(self):
-        parent = _discodata_provider(path="/site/species", parameters=[])
-        parent.virtual_id_parameter = "id_eunis"
+        parent = ProviderContext(path="/site/species")
         ctx_a = _discodata_provider(
             path="/site/species/1435",
             parameters=[],
+            virtual_id_parameter="id_eunis",
             is_virtual=True,
             parent=parent,
         )
         ctx_b = _discodata_provider(
             path="/site/species/2000",
             parameters=[],
+            virtual_id_parameter="id_eunis",
             is_virtual=True,
             parent=parent,
         )
@@ -1927,10 +1931,10 @@ class TestImplicitVirtualIdParameter(ConnectorDataSeamBase):
             path="/site/species/1435",
             sql_query="SELECT s.* FROM species s",
             parameters=["s*id_eunis"],
+            virtual_id_parameter="id_eunis",
             is_virtual=True,
             parent=parent,
         )
-        ctx.virtual_id_parameter = "id_eunis"
         fake = FakeDiscodata(responder=self._rows_by_id)
 
         with patch(ADAPTER_POST, side_effect=fake):
@@ -1942,11 +1946,15 @@ class TestImplicitVirtualIdParameter(ConnectorDataSeamBase):
     def test_virtual_page_requires_virtual_id_parameter_while_container_keeps_it_optional(
         self,
     ):
-        container = _discodata_provider(path="/site/species", parameters=[])
-        container.virtual_id_parameter = "id_eunis"
+        container = _discodata_provider(
+            path="/site/species",
+            parameters=[],
+            virtual_id_parameter="id_eunis",
+        )
         virtual = _discodata_provider(
             path="/site/species/1435",
             parameters=[],
+            virtual_id_parameter="id_eunis",
             is_virtual=True,
             parent=container,
         )
