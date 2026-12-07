@@ -8,7 +8,12 @@ from plone.restapi.deserializer import json_body
 from zope.component import getUtility
 from zope.dottedname.resolve import resolve
 
-from eea.api.dataconnector.filterkeys import getParameters, parse_filter_key
+from eea.api.dataconnector.filterkeys import (
+    effective_parameters,
+    effective_required_parameters,
+    getParameters,
+    parse_filter_key,
+)
 from eea.api.dataconnector.payload import CONTROL_KEYS, canonicalize_request
 
 Row = namedtuple("Row", ["index", "values", "table", "collate"])
@@ -34,12 +39,12 @@ def parseQuery(context, request):
     reg = getUtility(IRegistry)
     conditions = []
     form, data_query = _canonical_request(context, request)
-    parameters = getParameters(context.parameters)
+    parameters = effective_parameters(context)
     form_data_query = _filter_rows(form, _DISCODATA_CONTROL_KEYS)
     _data_query = mergeLists(data_query, form_data_query)
     db_version = form.get("db_version") or "latest"
     sql_parsed = getParsedSQLQuery(context, db_version)
-    required_parameters = context.required_parameters
+    required_parameters = effective_required_parameters(context)
     collate = context.collate
     # Get indexes
     __data_query = []
