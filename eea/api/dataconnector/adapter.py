@@ -19,17 +19,23 @@ from eea.api.dataconnector.interfaces import (
     IConnectorDataProvider,
     IDataProvider,
 )
+from eea.api.dataconnector.filterkeys import effective_parameters
 from eea.api.dataconnector.payload import CONTROL_KEYS
 from eea.api.dataconnector.utils import parse_positive_float, parse_positive_int, timing
-from eea.api.dataconnector.queryparser import parseQuery
+from eea.api.dataconnector.queryparser import combine, getParsedSQLQuery, parseQuery
 from eea.api.dataconnector.queryfilter import filteredData
 from eea.api.dataconnector import breaker
-from eea.api.dataconnector.exceptions import BadGateway, GatewayTimeout
+from eea.api.dataconnector.exceptions import (
+    BadGateway,
+    GatewayTimeout,
+    TooManyValuesError,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONNECT_TIMEOUT = 5.0
 DEFAULT_READ_TIMEOUT = 30.0
+DEFAULT_DISTINCT_PAGE_SIZE = 10000
 _LOG_DETAIL_LIMIT = 300
 
 
@@ -185,6 +191,112 @@ def _rows(req, elapsed, endpoint):
     return raw_rows
 
 
+def _format_sql(query):
+    formatted = sql_format(query)
+    if " <> " in formatted:
+        formatted = formatted.replace(" <> ", " != ")
+    return formatted
+
+
+def _distinct_page_size():
+    return (
+        parse_positive_int(os.environ.get("DISCODATA_DISTINCT_PAGE_SIZE"))
+        or DEFAULT_DISTINCT_PAGE_SIZE
+    )
+
+
+def _build_distinct_sql(context, column):
+    try:
+        parsed = getParsedSQLQuery(context, "latest")
+    except Exception as err:
+        raise ValueError(f"Could not parse connector SQL: {err}") from err
+
+    # Rewrite plain SELECTs in place because wrapping a `SELECT *` join in a
+    # derived table fails in SQL Server on duplicate column names; wrap compound
+    # queries (e.g. UNION) so DISTINCT and ORDER BY apply across all branches.
+    if "select" in parsed or "select_distinct" in parsed:
+        raw_select = parsed.get("select") or parsed.get("select_distinct")
+        select_items = (
+            raw_select
+            if isinstance(raw_select, list)
+            else ([raw_select] if isinstance(raw_select, dict) else [])
+        )
+        table = effective_parameters(context).get(column) or ""
+        col_expr = combine(table, column)
+        alias = None
+        for item in select_items:
+            if isinstance(item, dict) and item.get("name") == column:
+                col_expr = item["value"]
+                alias = column
+                break
+        for key in ("select", "select_distinct", "top", "limit", "offset"):
+            parsed.pop(key, None)
+        select_spec = {"value": col_expr}
+        if alias:
+            select_spec["name"] = alias
+        parsed["select_distinct"] = select_spec
+        parsed["orderby"] = {"value": col_expr}
+        return _format_sql(parsed)
+
+    parsed.pop("orderby", None)
+    return _format_sql(
+        {
+            "select_distinct": {"value": column},
+            "from": {"value": parsed, "name": "_distinct_src"},
+            "orderby": {"value": column},
+        }
+    )
+
+
+def distinct_column_values(context, column, max_values=None):
+    """Return sorted distinct non-empty string values of ``column`` for a connector.
+
+    Runs the connector's unfiltered SQL reduced to ``SELECT DISTINCT`` and
+    paged until a short page, reusing the Discodata timeouts and breakers.
+    Raises on transport errors, non-2xx, malformed answers, Discodata error
+    answers, empty results, or exceeding ``max_values``.
+    """
+    endpoint = getattr(context, "endpoint_url", None)
+    if not endpoint:
+        raise ValueError("Connector has no endpoint_url configured")
+    size = _distinct_page_size()
+
+    formatted_query = _build_distinct_sql(context, column)
+    values = set()
+    page = 1
+
+    while True:
+        data = {"query": formatted_query, "p": page, "nrOfHits": size}
+        identity = _query_identity(formatted_query, data)
+        req, elapsed = _post(endpoint, identity, data)
+        rows = _rows(req, elapsed, endpoint)
+        if rows is None:
+            raise BadGateway(f"Discodata reported errors on {endpoint}")
+
+        before = len(values)
+        for row in rows:
+            raw = row.get(column)
+            if raw is None:
+                continue
+            value = str(raw)
+            if not value:
+                continue
+            values.add(value)
+            if max_values is not None and len(values) > max_values:
+                raise TooManyValuesError(
+                    f"Distinct values for {column!r} exceeded cap of {max_values}"
+                )
+
+        if len(rows) < size or (before > 0 and len(values) == before):
+            break
+        page += 1
+
+    if not values:
+        raise BadGateway(f"Discodata returned no values for {column!r} on {endpoint}")
+
+    return sorted(values)
+
+
 @adapter(IConnectorDataProvider, IBrowserRequest)
 @implementer(IDataProvider)
 class DataProviderForConnectors:
@@ -220,11 +332,7 @@ class DataProviderForConnectors:
         elif len(conditions) == 1:
             query["where"] = conditions[0]
 
-        formatted_query = sql_format(query)
-        if " <> " in formatted_query:
-            formatted_query = formatted_query.replace(" <> ", " != ")
-
-        data["query"] = formatted_query
+        data["query"] = _format_sql(query)
 
         for key in sorted(CONTROL_KEYS):
             value = _paging(form, key)

@@ -13,3 +13,7 @@ class BadGateway(DiscodataProviderError, HTTPBadGateway):
 
 class GatewayTimeout(DiscodataProviderError, HTTPGatewayTimeout):
     """The upstream Discodata endpoint did not answer in time."""
+
+
+class TooManyValuesError(ValueError):
+    """A distinct-values query returned more values than the configured cap."""
