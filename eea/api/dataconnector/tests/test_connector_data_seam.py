@@ -1870,6 +1870,113 @@ class TestEchoedDbVersion(ConnectorDataSeamBase):
         self.assertEqual(omitted["data"], ver_a["data"])
 
 
+class TestImplicitVirtualIdParameter(ConnectorDataSeamBase):
+    """Verify implicit virtual_id_parameter declaration, caching and requirement."""
+
+    def _rows_by_id(self, sent):
+        sql = sent.get("query", "")
+        if "'1435'" in sql:
+            return {"results": [{"id_eunis": "1435", "name": "Lynx"}]}
+        if "'2000'" in sql:
+            return {"results": [{"id_eunis": "2000", "name": "Wolf"}]}
+        return {
+            "results": [
+                {"id_eunis": "1435", "name": "Lynx"},
+                {"id_eunis": "2000", "name": "Wolf"},
+            ]
+        }
+
+    def test_virtual_page_filters_and_caches_with_undeclared_virtual_id_parameter(self):
+        parent = _discodata_provider(path="/site/species", parameters=[])
+        parent.virtual_id_parameter = "id_eunis"
+        ctx_a = _discodata_provider(
+            path="/site/species/1435",
+            parameters=[],
+            is_virtual=True,
+            parent=parent,
+        )
+        ctx_b = _discodata_provider(
+            path="/site/species/2000",
+            parameters=[],
+            is_virtual=True,
+            parent=parent,
+        )
+        fake = FakeDiscodata(responder=self._rows_by_id)
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp_a = connector_data_response(ctx_a, _get_request({"id_eunis": "1435"}))
+            resp_b = connector_data_response(ctx_b, _get_request({"id_eunis": "2000"}))
+            resp_a_cached = connector_data_response(
+                ctx_a, _get_request({"id_eunis": "1435"})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("id_eunis = '1435'", fake.calls[0][1]["query"])
+        self.assertIn("id_eunis = '2000'", fake.calls[1][1]["query"])
+        self.assertEqual(
+            resp_a["data"]["results"], {"id_eunis": ["1435"], "name": ["Lynx"]}
+        )
+        self.assertEqual(
+            resp_b["data"]["results"], {"id_eunis": ["2000"], "name": ["Wolf"]}
+        )
+        self.assertEqual(resp_a_cached["data"], resp_a["data"])
+
+    def test_explicit_table_qualified_parameter_wins_over_implicit_virtual_id(self):
+        parent = ProviderContext(path="/site/species")
+        ctx = _discodata_provider(
+            path="/site/species/1435",
+            sql_query="SELECT s.* FROM species s",
+            parameters=["s*id_eunis"],
+            is_virtual=True,
+            parent=parent,
+        )
+        ctx.virtual_id_parameter = "id_eunis"
+        fake = FakeDiscodata(responder=self._rows_by_id)
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            connector_data_response(ctx, _get_request({"id_eunis": "1435"}))
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("s.id_eunis = '1435'", fake.calls[0][1]["query"])
+
+    def test_virtual_page_requires_virtual_id_parameter_while_container_keeps_it_optional(
+        self,
+    ):
+        container = _discodata_provider(path="/site/species", parameters=[])
+        container.virtual_id_parameter = "id_eunis"
+        virtual = _discodata_provider(
+            path="/site/species/1435",
+            parameters=[],
+            is_virtual=True,
+            parent=container,
+        )
+        fake = FakeDiscodata(responder=self._rows_by_id)
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            missing = connector_data_response(virtual, _get_request())
+            container_bare = connector_data_response(container, _get_request())
+            container_a = connector_data_response(
+                container, _get_request({"id_eunis": "1435"})
+            )
+            container_b = connector_data_response(
+                container, _get_request({"id_eunis": "2000"})
+            )
+
+        self.assertEqual(missing["data"]["results"], {})
+        self.assertEqual(len(fake.calls), 3)
+        self.assertNotIn("WHERE", fake.calls[0][1]["query"])
+        self.assertEqual(
+            container_bare["data"]["results"],
+            {"id_eunis": ["1435", "2000"], "name": ["Lynx", "Wolf"]},
+        )
+        self.assertEqual(
+            container_a["data"]["results"], {"id_eunis": ["1435"], "name": ["Lynx"]}
+        )
+        self.assertEqual(
+            container_b["data"]["results"], {"id_eunis": ["2000"], "name": ["Wolf"]}
+        )
+
+
 def test_suite():
     """Test suite."""
     return unittest.defaultTestLoader.loadTestsFromName(__name__)
