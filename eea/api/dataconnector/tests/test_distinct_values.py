@@ -51,11 +51,12 @@ class TestDistinctColumnValues(unittest.TestCase):
     def tearDown(self):
         breaker.reset()
 
-    def test_pages_until_short_page_and_returns_sorted_distinct_strings(self):
+    def test_pages_until_empty_page_even_when_upstream_caps_page_size(self):
         ctx = _connector()
         pages = [
             FakeResponse(payload={"results": [{"id_eunis": 2000}, {"id_eunis": 1435}]}),
             FakeResponse(payload={"results": [{"id_eunis": 3000}]}),
+            FakeResponse(payload={"results": []}),
         ]
         calls = []
 
@@ -63,30 +64,29 @@ class TestDistinctColumnValues(unittest.TestCase):
             calls.append((endpoint, dict(data), timeout))
             return pages[len(calls) - 1]
 
+        # Request 10 per page while Discodata caps at 2: must keep paging until empty.
         with (
             patch(ADAPTER_POST, side_effect=fake_post),
-            patch.dict(os.environ, {"DISCODATA_DISTINCT_PAGE_SIZE": "2"}),
+            patch.dict(os.environ, {"DISCODATA_DISTINCT_PAGE_SIZE": "10"}),
         ):
             values = distinct_column_values(ctx, "id_eunis")
 
         self.assertEqual(values, ["1435", "2000", "3000"])
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertEqual(calls[0][0], ENDPOINT)
-        self.assertEqual(calls[0][1]["p"], 1)
-        self.assertEqual(calls[0][1]["nrOfHits"], 2)
-        self.assertEqual(calls[1][1]["p"], 2)
-        self.assertEqual(calls[1][1]["nrOfHits"], 2)
+        self.assertEqual([c[1]["p"] for c in calls], [1, 2, 3])
+        self.assertEqual([c[1]["nrOfHits"] for c in calls], [10, 10, 10])
         self.assertEqual(
             calls[0][1]["query"],
             "SELECT DISTINCT id_eunis FROM BISE.latest.species "
             "WHERE active = 1 ORDER BY id_eunis",
         )
 
-    def test_exact_multiple_of_page_size_fetches_trailing_empty_page(self):
+    def test_stops_when_page_adds_no_new_values(self):
         ctx = _connector()
         pages = [
             FakeResponse(payload={"results": [{"id_eunis": "A"}, {"id_eunis": "B"}]}),
-            FakeResponse(payload={"results": []}),
+            FakeResponse(payload={"results": [{"id_eunis": "A"}, {"id_eunis": "B"}]}),
         ]
         calls = []
 
@@ -120,6 +120,8 @@ class TestDistinctColumnValues(unittest.TestCase):
 
         def fake_post(endpoint, data=None, timeout=None):
             queries.append(data["query"])
+            if data["p"] > 1:
+                return FakeResponse(payload={"results": []})
             key = "id_eunis" if "species" in data["query"] else "site_code"
             return FakeResponse(payload={"results": [{key: "X1"}]})
 
@@ -129,8 +131,8 @@ class TestDistinctColumnValues(unittest.TestCase):
 
         self.assertIn("SELECT DISTINCT s.id_eunis FROM species AS s", queries[0])
         self.assertIn("ORDER BY s.id_eunis", queries[0])
-        self.assertIn("SELECT DISTINCT site_code FROM (", queries[1])
-        self.assertIn("ORDER BY site_code", queries[1])
+        self.assertIn("SELECT DISTINCT site_code FROM (", queries[2])
+        self.assertIn("ORDER BY site_code", queries[2])
 
     def test_raises_on_discodata_errors_answer(self):
         ctx = _connector()
