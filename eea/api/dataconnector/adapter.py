@@ -216,11 +216,12 @@ def _build_distinct_sql(context, column):
     # queries (e.g. UNION) so DISTINCT and ORDER BY apply across all branches.
     if "select" in parsed or "select_distinct" in parsed:
         raw_select = parsed.get("select") or parsed.get("select_distinct")
-        select_items = (
-            raw_select
-            if isinstance(raw_select, list)
-            else ([raw_select] if isinstance(raw_select, dict) else [])
-        )
+        if isinstance(raw_select, list):
+            select_items = raw_select
+        elif isinstance(raw_select, dict):
+            select_items = [raw_select]
+        else:
+            select_items = []
         table = effective_parameters(context).get(column) or ""
         col_expr = combine(table, column)
         alias = None
@@ -249,13 +250,7 @@ def _build_distinct_sql(context, column):
 
 
 def distinct_column_values(context, column, max_values=None):
-    """Return sorted distinct non-empty string values of ``column`` for a connector.
-
-    Runs the connector's unfiltered SQL reduced to ``SELECT DISTINCT`` and
-    paged until a short page, reusing the Discodata timeouts and breakers.
-    Raises on transport errors, non-2xx, malformed answers, Discodata error
-    answers, empty results, or exceeding ``max_values``.
-    """
+    """Return sorted distinct non-empty string values of ``column`` for a connector."""
     endpoint = getattr(context, "endpoint_url", None)
     if not endpoint:
         raise ValueError("Connector has no endpoint_url configured")
@@ -273,7 +268,7 @@ def distinct_column_values(context, column, max_values=None):
         if rows is None:
             raise BadGateway(f"Discodata reported errors on {endpoint}")
 
-        before = len(values)
+        known_before = len(values)
         for row in rows:
             raw = row.get(column)
             if raw is None:
@@ -287,7 +282,7 @@ def distinct_column_values(context, column, max_values=None):
                     f"Distinct values for {column!r} exceeded cap of {max_values}"
                 )
 
-        if len(rows) < size or (before > 0 and len(values) == before):
+        if not rows or len(values) == known_before:
             break
         page += 1
 
@@ -344,7 +339,10 @@ class DataProviderForConnectors:
         req, elapsed = _post(endpoint, identity, data)
         rows = _rows(req, elapsed, endpoint)
         if rows is None:
-            return {"results": {}, "metadata": metadata}
+            return {
+                "results": {},
+                "metadata": {**metadata, "discodata_errors": True},
+            }
         return {
             "results": filteredData(rows, data_query),
             "metadata": metadata,
