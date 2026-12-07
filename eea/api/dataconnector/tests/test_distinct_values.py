@@ -1,5 +1,6 @@
 """Tests for distinct_column_values in eea.api.dataconnector.adapter."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -62,8 +63,11 @@ class TestDistinctColumnValues(unittest.TestCase):
             calls.append((endpoint, dict(data), timeout))
             return pages[len(calls) - 1]
 
-        with patch(ADAPTER_POST, side_effect=fake_post):
-            values = distinct_column_values(ctx, "id_eunis", page_size=2)
+        with (
+            patch(ADAPTER_POST, side_effect=fake_post),
+            patch.dict(os.environ, {"DISCODATA_DISTINCT_PAGE_SIZE": "2"}),
+        ):
+            values = distinct_column_values(ctx, "id_eunis")
 
         self.assertEqual(values, ["1435", "2000", "3000"])
         self.assertEqual(len(calls), 2)
@@ -90,8 +94,11 @@ class TestDistinctColumnValues(unittest.TestCase):
             calls.append(dict(data))
             return pages[len(calls) - 1]
 
-        with patch(ADAPTER_POST, side_effect=fake_post):
-            values = distinct_column_values(ctx, "id_eunis", page_size=2)
+        with (
+            patch(ADAPTER_POST, side_effect=fake_post),
+            patch.dict(os.environ, {"DISCODATA_DISTINCT_PAGE_SIZE": "2"}),
+        ):
+            values = distinct_column_values(ctx, "id_eunis")
 
         self.assertEqual(values, ["A", "B"])
         self.assertEqual([c["p"] for c in calls], [1, 2])
@@ -201,8 +208,12 @@ class TestDistinctColumnValues(unittest.TestCase):
             calls.append(dict(data))
             return pages[len(calls) - 1]
 
-        with patch(ADAPTER_POST, side_effect=fake_post), self.assertRaises(ValueError):
-            distinct_column_values(ctx, "id_eunis", page_size=2, max_values=3)
+        with (
+            patch(ADAPTER_POST, side_effect=fake_post),
+            patch.dict(os.environ, {"DISCODATA_DISTINCT_PAGE_SIZE": "2"}),
+            self.assertRaises(ValueError),
+        ):
+            distinct_column_values(ctx, "id_eunis", max_values=3)
 
         self.assertEqual(len(calls), 2)
 

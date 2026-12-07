@@ -7,29 +7,29 @@ import time
 
 import requests
 from mo_sql_parsing import format as sql_format
-from plone.restapi.types.adapters import DefaultJsonSchemaProvider
-from plone.restapi.types.interfaces import IJsonSchemaProvider
 from urllib3.exceptions import ProtocolError, ReadTimeoutError
 from zope.component import adapter
-from zope.interface import Interface, implementer
-from zope.publisher.interfaces.browser import IBrowserRequest
+from zope.interface import implementer
+from zope.interface import Interface
 from zope.schema.interfaces import IField
-
+from zope.publisher.interfaces.browser import IBrowserRequest
+from plone.restapi.types.interfaces import IJsonSchemaProvider
+from plone.restapi.types.adapters import DefaultJsonSchemaProvider
+from eea.api.dataconnector.interfaces import (
+    IConnectorDataProvider,
+    IDataProvider,
+)
+from eea.api.dataconnector.filterkeys import effective_parameters
+from eea.api.dataconnector.payload import CONTROL_KEYS
+from eea.api.dataconnector.utils import parse_positive_float, parse_positive_int, timing
+from eea.api.dataconnector.queryparser import combine, getParsedSQLQuery, parseQuery
+from eea.api.dataconnector.queryfilter import filteredData
 from eea.api.dataconnector import breaker
 from eea.api.dataconnector.exceptions import (
     BadGateway,
     GatewayTimeout,
     TooManyValuesError,
 )
-from eea.api.dataconnector.filterkeys import effective_parameters
-from eea.api.dataconnector.interfaces import (
-    IConnectorDataProvider,
-    IDataProvider,
-)
-from eea.api.dataconnector.payload import CONTROL_KEYS
-from eea.api.dataconnector.queryfilter import filteredData
-from eea.api.dataconnector.queryparser import combine, getParsedSQLQuery, parseQuery
-from eea.api.dataconnector.utils import parse_positive_float, parse_positive_int, timing
 
 logger = logging.getLogger(__name__)
 
@@ -198,44 +198,33 @@ def _format_sql(query):
     return formatted
 
 
-def _distinct_page_size(page_size=None):
-    if page_size is not None:
-        parsed = parse_positive_int(page_size)
-        if parsed is None:
-            raise ValueError(f"Invalid page_size: {page_size!r}")
-        return parsed
+def _distinct_page_size():
     return (
         parse_positive_int(os.environ.get("DISCODATA_DISTINCT_PAGE_SIZE"))
         or DEFAULT_DISTINCT_PAGE_SIZE
     )
 
 
-def _select_items(parsed):
-    raw = parsed.get("select") or parsed.get("select_distinct")
-    if isinstance(raw, list):
-        return raw
-    if isinstance(raw, dict):
-        return [raw]
-    return []
-
-
-def _build_distinct_sql(context, column, db_version="latest"):
-    sql_query = getattr(context, "sql_query", None)
-    if not sql_query or not sql_query.strip():
-        raise ValueError("Connector has no sql_query configured")
-    if not column or not isinstance(column, str):
-        raise ValueError("Column name is required")
-
+def _build_distinct_sql(context, column):
     try:
-        parsed = getParsedSQLQuery(context, db_version)
+        parsed = getParsedSQLQuery(context, "latest")
     except Exception as err:
         raise ValueError(f"Could not parse connector SQL: {err}") from err
 
+    # Rewrite plain SELECTs in place because wrapping a `SELECT *` join in a
+    # derived table fails in SQL Server on duplicate column names; wrap compound
+    # queries (e.g. UNION) so DISTINCT and ORDER BY apply across all branches.
     if "select" in parsed or "select_distinct" in parsed:
+        raw_select = parsed.get("select") or parsed.get("select_distinct")
+        select_items = (
+            raw_select
+            if isinstance(raw_select, list)
+            else ([raw_select] if isinstance(raw_select, dict) else [])
+        )
         table = effective_parameters(context).get(column) or ""
         col_expr = combine(table, column)
         alias = None
-        for item in _select_items(parsed):
+        for item in select_items:
             if isinstance(item, dict) and item.get("name") == column:
                 col_expr = item["value"]
                 alias = column
@@ -259,9 +248,7 @@ def _build_distinct_sql(context, column, db_version="latest"):
     )
 
 
-def distinct_column_values(
-    context, column, *, page_size=None, max_values=None, db_version="latest"
-):
+def distinct_column_values(context, column, max_values=None):
     """Return sorted distinct non-empty string values of ``column`` for a connector.
 
     Runs the connector's unfiltered SQL reduced to ``SELECT DISTINCT`` and
@@ -272,11 +259,9 @@ def distinct_column_values(
     endpoint = getattr(context, "endpoint_url", None)
     if not endpoint:
         raise ValueError("Connector has no endpoint_url configured")
-    size = _distinct_page_size(page_size)
-    if max_values is not None and parse_positive_int(max_values) is None:
-        raise ValueError(f"Invalid max_values: {max_values!r}")
+    size = _distinct_page_size()
 
-    formatted_query = _build_distinct_sql(context, column, db_version=db_version)
+    formatted_query = _build_distinct_sql(context, column)
     values = set()
     page = 1
 
