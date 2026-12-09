@@ -206,10 +206,6 @@ class ConnectorData:
             "connector-data": {
                 "@id": "{}/@connector-data".format(self.context.absolute_url()),
                 "path": path,
-                "data": {
-                    "results": {},
-                    "metadata": {},
-                },
                 "payload": echoed,
             }
         }
