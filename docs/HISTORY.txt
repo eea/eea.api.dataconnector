@@ -3,6 +3,16 @@ Changelog
 
 13.1-dev0 - (unreleased)
 ---------------------------
+* Fix: Omit the empty ``data`` placeholder from unexpanded ``connector-data``
+  component responses (return ``@id``, ``path``, and ``payload`` only) so
+  ``volto-datablocks`` does not cache an empty result and suppress its own
+  fetch - refs #310349
+  [eea]
+* Fix: Pin the virtual page's own ``virtual_id_parameter`` row in canonical
+  ``data_query`` (dropping request filters for that index) for both Discodata
+  and CSV/file providers so callers can add filters without replacing or
+  removing the virtual ID - refs #310349
+  [eea]
 * Feature: Add public ``distinct_column_values`` helper in
   ``eea.api.dataconnector.adapter`` to fetch paged distinct column values from
   a connector's SQL reusing Discodata timeouts and circuit breakers -

@@ -6,7 +6,11 @@ import re
 
 from Acquisition import aq_base
 
-from eea.api.dataconnector.filterkeys import effective_parameters, parse_filter_key
+from eea.api.dataconnector.filterkeys import (
+    effective_parameters,
+    parse_filter_key,
+    virtual_id_parameter,
+)
 from eea.api.dataconnector.providers import file_headers, provider_kind
 from eea.api.dataconnector.utils import BoundedCache, parse_positive_int
 
@@ -39,10 +43,24 @@ def _dropped_form_name(key):
     return parse_filter_key(key)[0]
 
 
-def _partition_form(merged, predicate):
+def _pinned_virtual_rows(context):
+    """Return ``(param, rows)`` when a virtual page pins its own ID row."""
+    raw = aq_base(context)
+    if not getattr(raw, "is_virtual", False):
+        return None, []
+    param = virtual_id_parameter(context)
+    if not param:
+        return None, []
+    rows = [row for row in _stored_data_query(context) if _row_index(row) == param]
+    return (param, rows) if rows else (None, [])
+
+
+def _partition_form(merged, predicate, pinned_param=None):
     form = {}
     dropped = set()
     for key, value in merged.items():
+        if pinned_param and parse_filter_key(key)[0] == pinned_param:
+            continue
         if predicate(key, value):
             form[key] = value
             continue
@@ -59,17 +77,23 @@ def _row_index(row):
     return str(index) if index else None
 
 
-def _partition_data_query(context, body_data_query, allowed_indexes):
+def _partition_data_query(
+    context, body_data_query, allowed_indexes, pinned_param=None, pinned_rows=()
+):
     allowed = []
     dropped = set()
     for row in body_data_query or ():
         index = _row_index(row)
+        if pinned_param and index == pinned_param:
+            continue
         if index and index in allowed_indexes:
             allowed.append(row)
             continue
         if index:
             dropped.add(index)
-    return allowed or _stored_data_query(context), dropped
+    if allowed:
+        return list(pinned_rows) + allowed, dropped
+    return _stored_data_query(context), dropped
 
 
 def _is_allowed_entry(key, value, indexes):
@@ -119,9 +143,14 @@ def cache_identity(payload):
 
 
 def _canonicalize(context, merged, body_data_query, is_allowed, allowed_indexes):
-    form, dropped_form = _partition_form(merged, is_allowed)
+    pinned_param, pinned_rows = _pinned_virtual_rows(context)
+    form, dropped_form = _partition_form(merged, is_allowed, pinned_param=pinned_param)
     data_query, dropped_rows = _partition_data_query(
-        context, body_data_query, allowed_indexes
+        context,
+        body_data_query,
+        allowed_indexes,
+        pinned_param=pinned_param,
+        pinned_rows=pinned_rows,
     )
     return form, data_query, frozenset(dropped_form | dropped_rows)
 

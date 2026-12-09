@@ -154,12 +154,19 @@ def _file_provider(
     path="/site/file-provider",
     data_query=None,
     modified="2026-12-01T00:00:00Z",
+    virtual_id_parameter=None,
+    is_virtual=False,
+    parent=None,
 ):
-    ctx = ProviderContext(path=path)
+    ctx = ProviderContext(path=path, is_virtual=is_virtual)
     alsoProvides(ctx, IFileDataProvider)
     ctx.file = SimpleNamespace(data=csv_bytes)
     ctx.data_query = data_query
     ctx.modified = lambda: modified
+    if virtual_id_parameter is not None:
+        ctx.virtual_id_parameter = virtual_id_parameter
+    if parent is not None:
+        return ctx.__of__(parent)
     return ctx
 
 
@@ -1983,6 +1990,207 @@ class TestImplicitVirtualIdParameter(ConnectorDataSeamBase):
         self.assertEqual(
             container_b["data"]["results"], {"id_eunis": ["2000"], "name": ["Wolf"]}
         )
+
+    def test_unexpanded_connector_data_omits_data_placeholder(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            unexpanded = ConnectorData(ctx, _get_request({"country": "DE"}))(
+                expand=False
+            )["connector-data"]
+            expanded = ConnectorData(ctx, _get_request({"country": "DE"}))(expand=True)[
+                "connector-data"
+            ]
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertNotIn("data", unexpanded)
+        self.assertEqual(set(unexpanded.keys()), {"@id", "path", "payload"})
+        self.assertEqual(expanded["data"]["results"], {"country": ["DE"]})
+
+    def test_virtual_id_is_pinned_for_file_provider_requests(self):
+        csv_blob = (
+            b"book_id,title,genre\n"
+            b"BK0001,Pride and Prejudice,Romance\n"
+            b"BK0002,Moby-Dick,Adventure\n"
+        )
+        parent = ProviderContext(path="/site/books")
+        stored_id = {
+            "i": "book_id",
+            "o": "plone.app.querystring.operation.string.is",
+            "v": ["BK0001"],
+        }
+        ctx = _file_provider(
+            csv_blob,
+            path="/site/books/BK0001",
+            data_query=[stored_id],
+            virtual_id_parameter="book_id",
+            is_virtual=True,
+            parent=parent,
+        )
+
+        romance = connector_data_response(
+            ctx,
+            _post_request(
+                body={
+                    "data_query": [
+                        {
+                            "i": "genre",
+                            "o": "plone.app.querystring.operation.string.is",
+                            "v": ["Romance"],
+                        }
+                    ]
+                }
+            ),
+        )
+        adventure = connector_data_response(
+            ctx,
+            _post_request(
+                body={
+                    "data_query": [
+                        {
+                            "i": "genre",
+                            "o": "plone.app.querystring.operation.string.is",
+                            "v": ["Adventure"],
+                        }
+                    ]
+                }
+            ),
+        )
+        other_id = connector_data_response(
+            ctx,
+            _post_request(
+                body={
+                    "data_query": [
+                        {
+                            "i": "book_id",
+                            "o": "plone.app.querystring.operation.string.is",
+                            "v": ["BK0002"],
+                        }
+                    ]
+                }
+            ),
+        )
+        other_id_form = connector_data_response(
+            ctx, _post_request(body={"form": {"book_id": "BK0002"}})
+        )
+        bare = connector_data_response(ctx, _post_request(body={}))
+
+        self.assertEqual(
+            romance["data"]["results"],
+            {
+                "book_id": ["BK0001"],
+                "title": ["Pride and Prejudice"],
+                "genre": ["Romance"],
+            },
+        )
+        self.assertEqual(adventure["data"]["results"], {})
+        self.assertEqual(other_id["data"]["results"], romance["data"]["results"])
+        self.assertEqual(other_id_form["data"]["results"], romance["data"]["results"])
+        self.assertEqual(bare["data"]["results"], romance["data"]["results"])
+
+    def test_virtual_id_is_pinned_for_discodata_provider_requests(self):
+        parent = ProviderContext(path="/site/books")
+        stored_id = {
+            "i": "book_id",
+            "o": "plone.app.querystring.operation.string.is",
+            "v": ["BK0001"],
+        }
+        ctx = _discodata_provider(
+            path="/site/books/BK0001",
+            parameters=["genre"],
+            data_query=[stored_id],
+            virtual_id_parameter="book_id",
+            is_virtual=True,
+            parent=parent,
+        )
+
+        def _responder(sent):
+            sql = sent.get("query", "")
+            rows = [
+                {
+                    "book_id": "BK0001",
+                    "title": "Pride and Prejudice",
+                    "genre": "Romance",
+                },
+                {"book_id": "BK0002", "title": "Moby-Dick", "genre": "Adventure"},
+            ]
+            if "'BK0001'" in sql:
+                rows = [r for r in rows if r["book_id"] == "BK0001"]
+            elif "'BK0002'" in sql:
+                rows = [r for r in rows if r["book_id"] == "BK0002"]
+            if "'Romance'" in sql:
+                rows = [r for r in rows if r["genre"] == "Romance"]
+            elif "'Adventure'" in sql:
+                rows = [r for r in rows if r["genre"] == "Adventure"]
+            return {"results": rows}
+
+        fake = FakeDiscodata(responder=_responder)
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            romance = connector_data_response(
+                ctx,
+                _post_request(
+                    body={
+                        "data_query": [
+                            {
+                                "i": "genre",
+                                "o": "plone.app.querystring.operation.string.is",
+                                "v": ["Romance"],
+                            }
+                        ]
+                    }
+                ),
+            )
+            adventure = connector_data_response(
+                ctx,
+                _post_request(
+                    body={
+                        "data_query": [
+                            {
+                                "i": "genre",
+                                "o": "plone.app.querystring.operation.string.is",
+                                "v": ["Adventure"],
+                            }
+                        ]
+                    }
+                ),
+            )
+            other_id = connector_data_response(
+                ctx,
+                _post_request(
+                    body={
+                        "data_query": [
+                            {
+                                "i": "book_id",
+                                "o": "plone.app.querystring.operation.string.is",
+                                "v": ["BK0002"],
+                            }
+                        ]
+                    }
+                ),
+            )
+            other_id_form = connector_data_response(
+                ctx, _post_request(body={"form": {"book_id": "BK0002"}})
+            )
+            bare = connector_data_response(ctx, _post_request(body={}))
+
+        self.assertEqual(
+            romance["data"]["results"],
+            {
+                "book_id": ["BK0001"],
+                "title": ["Pride and Prejudice"],
+                "genre": ["Romance"],
+            },
+        )
+        self.assertEqual(adventure["data"]["results"], {})
+        self.assertEqual(other_id["data"]["results"], romance["data"]["results"])
+        self.assertEqual(other_id_form["data"]["results"], romance["data"]["results"])
+        self.assertEqual(bare["data"]["results"], romance["data"]["results"])
+        # other_id, other_id_form and bare share the same cache entry.
+        self.assertEqual(len(fake.calls), 3)
+        for _, sent in fake.calls:
+            self.assertIn("book_id = 'BK0001'", sent["query"])
 
 
 def test_suite():
