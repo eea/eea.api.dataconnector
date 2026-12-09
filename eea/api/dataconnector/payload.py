@@ -3,7 +3,7 @@
 import json
 import logging
 import re
-from contextlib import contextmanager
+from typing import NamedTuple
 
 from Acquisition import aq_base
 
@@ -27,30 +27,22 @@ _WARNED_DROPS_MAX = 2048
 _warned_drops = BoundedCache(_WARNED_DROPS_MAX)
 
 
-def is_endpoint_request(request):
-    """Return True while executing an explicit ``@connector-data`` service request."""
-    return bool(getattr(request, _ENDPOINT_REQUEST_ATTR, False))
+class _VirtualFilterRules(NamedTuple):
+    is_virtual_ctx: bool
+    pinned_param: object
+    drop_param: object
+    stored: list
 
 
-@contextmanager
-def endpoint_request_scope(request, is_endpoint):
-    """Mark ``request`` as an endpoint call for downstream query canonicalization."""
-    if not is_endpoint:
-        yield
-        return
-    previous = getattr(request, _ENDPOINT_REQUEST_ATTR, None)
-    try:
+def mark_endpoint_request(request):
+    """Mark ``request`` as an explicit ``@connector-data`` service request."""
+    if hasattr(request, "__dict__"):
         setattr(request, _ENDPOINT_REQUEST_ATTR, True)
-    except AttributeError:
-        yield
-        return
-    try:
-        yield
-    finally:
-        if previous is None:
-            delattr(request, _ENDPOINT_REQUEST_ATTR)
-        else:
-            setattr(request, _ENDPOINT_REQUEST_ATTR, previous)
+
+
+def is_endpoint_request(request):
+    """Return True when ``request`` was marked by a ``@connector-data`` service."""
+    return bool(getattr(request, _ENDPOINT_REQUEST_ATTR, False))
 
 
 def _stored_data_query(context):
@@ -73,15 +65,14 @@ def _dropped_form_name(key):
 
 
 def _virtual_filter_rules(context, is_endpoint):
-    """Return ``(is_virtual_ctx, pinned_param, drop_param, stored)``."""
     vparam = virtual_id_parameter(context)
     if not vparam:
-        return False, None, None, []
+        return _VirtualFilterRules(False, None, None, [])
     stored = _stored_data_query(context)
     if getattr(aq_base(context), "is_virtual", False):
         has_row = any(_row_index(row) == vparam for row in stored)
-        return True, (vparam if has_row else None), None, stored
-    return True, None, (vparam if is_endpoint else None), stored
+        return _VirtualFilterRules(True, vparam if has_row else None, None, stored)
+    return _VirtualFilterRules(True, None, vparam if is_endpoint else None, stored)
 
 
 def _form_filter_indexes(form):
@@ -91,28 +82,15 @@ def _form_filter_indexes(form):
 
 
 def _merge_virtual_data_query(stored, allowed, drop_param=None, form_indexes=()):
-    by_index = {}
-    for row in allowed:
-        by_index.setdefault(_row_index(row), []).append(row)
-
-    merged = []
-    seen = set()
-    for row in stored:
-        index = _row_index(row)
-        if index in by_index:
-            if index not in seen:
-                merged.extend(by_index[index])
-                seen.add(index)
-        elif index != drop_param and index not in form_indexes:
-            merged.append(row)
-
-    for row in allowed:
-        index = _row_index(row)
-        if index not in seen:
-            merged.extend(by_index[index])
-            seen.add(index)
-
-    return merged
+    by_index = {_row_index(r): r for r in allowed}
+    dropped = set(form_indexes) | {drop_param}
+    replaced = [
+        by_index.get(_row_index(r), r)
+        for r in stored
+        if _row_index(r) in by_index or _row_index(r) not in dropped
+    ]
+    stored_indexes = {_row_index(r) for r in stored}
+    return replaced + [r for r in allowed if _row_index(r) not in stored_indexes]
 
 
 def _partition_form(merged, predicate, pinned_param=None):
@@ -138,18 +116,11 @@ def _row_index(row):
 
 
 def _partition_data_query(
-    context,
-    body_data_query,
-    allowed_indexes,
-    *,
-    is_virtual_ctx=False,
-    pinned_param=None,
-    drop_param=None,
-    stored=(),
-    form_indexes=(),
+    context, body_data_query, allowed_indexes, *, rules=None, form_indexes=()
 ):
     allowed = []
     dropped = set()
+    pinned_param = rules.pinned_param if rules else None
     for row in body_data_query or ():
         index = _row_index(row)
         if pinned_param and index == pinned_param:
@@ -159,10 +130,13 @@ def _partition_data_query(
             continue
         if index:
             dropped.add(index)
-    if is_virtual_ctx:
+    if rules and rules.is_virtual_ctx:
         return (
             _merge_virtual_data_query(
-                stored, allowed, drop_param=drop_param, form_indexes=form_indexes
+                rules.stored,
+                allowed,
+                drop_param=rules.drop_param,
+                form_indexes=form_indexes,
             ),
             dropped,
         )
@@ -218,19 +192,16 @@ def cache_identity(payload):
 def _canonicalize(
     context, merged, body_data_query, is_allowed, allowed_indexes, is_endpoint=False
 ):
-    is_virtual_ctx, pinned_param, drop_param, stored = _virtual_filter_rules(
-        context, is_endpoint
+    rules = _virtual_filter_rules(context, is_endpoint)
+    form, dropped_form = _partition_form(
+        merged, is_allowed, pinned_param=rules.pinned_param
     )
-    form, dropped_form = _partition_form(merged, is_allowed, pinned_param=pinned_param)
     data_query, dropped_rows = _partition_data_query(
         context,
         body_data_query,
         allowed_indexes,
-        is_virtual_ctx=is_virtual_ctx,
-        pinned_param=pinned_param,
-        drop_param=drop_param,
-        stored=stored,
-        form_indexes=_form_filter_indexes(form) if is_virtual_ctx else (),
+        rules=rules,
+        form_indexes=_form_filter_indexes(form) if rules.is_virtual_ctx else (),
     )
     return form, data_query, frozenset(dropped_form | dropped_rows)
 
