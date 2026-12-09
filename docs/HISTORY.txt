@@ -3,6 +3,15 @@ Changelog
 
 13.1-dev0 - (unreleased)
 ---------------------------
+* Feature: Merge stored ``data_query`` presets with request filters on virtual
+  containers and virtual pages (contexts with ``virtual_id_parameter``):
+  ``@connector-data`` endpoints drop the container's ID default while keeping
+  other stored presets, request filters add or replace by index except the
+  pinned virtual ID on virtual pages, and page expansions keep all stored
+  filters including the ID default. Note for IED: this changes stored-filter
+  handling on the ``facility`` virtual container while leaving non-virtual
+  connector pages unchanged - refs #310349
+  [eea]
 * Fix: Omit the empty ``data`` placeholder from unexpanded ``connector-data``
   component responses (return ``@id``, ``path``, and ``payload`` only) so
   ``volto-datablocks`` does not cache an empty result and suppress its own

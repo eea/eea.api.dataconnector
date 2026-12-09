@@ -30,6 +30,7 @@ from eea.api.dataconnector.payload import (
     cache_identity,
     canonicalize_request,
     echo_payload,
+    endpoint_request_scope,
     log_dropped_names,
 )
 from eea.api.dataconnector.providers import context_cache_revision, provider_kind
@@ -139,6 +140,8 @@ def _provider_name(context):
 class ConnectorData:
     """connector data"""
 
+    is_endpoint = False
+
     def __init__(self, context, request):
         self.context = context
         self.request = request
@@ -166,6 +169,7 @@ class ConnectorData:
             self.request.form,
             self.body.get("form", {}),
             self.body.get("data_query"),
+            is_endpoint=self.is_endpoint,
         )
         return {"data_query": data_query, "form": form}, dropped
 
@@ -184,7 +188,8 @@ class ConnectorData:
         connector = getMultiAdapter(
             (self.context, self.request), IDataProvider, name=name
         )
-        return _normalize_provider_data(connector.provided_data)
+        with endpoint_request_scope(self.request, self.is_endpoint):
+            return _normalize_provider_data(connector.provided_data)
 
     def __call__(self, expand=False):
         self._ensure_request_body()
@@ -408,6 +413,7 @@ def connector_data_response(context, request):
     if connector is None:
         raise NotFound(context, "@connector-data", request)
 
+    connector.is_endpoint = True
     try:
         result = connector(expand=True)
     except ComponentLookupError as ex:
