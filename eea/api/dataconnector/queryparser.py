@@ -14,7 +14,11 @@ from eea.api.dataconnector.filterkeys import (
     getParameters as getParameters,
     parse_filter_key,
 )
-from eea.api.dataconnector.payload import CONTROL_KEYS, canonicalize_request
+from eea.api.dataconnector.payload import (
+    CONTROL_KEYS,
+    canonicalize_request,
+    is_endpoint_request,
+)
 
 Row = namedtuple("Row", ["index", "values", "table", "collate"])
 _DISCODATA_CONTROL_KEYS = CONTROL_KEYS | frozenset(("db_version",))
@@ -23,7 +27,11 @@ _DISCODATA_CONTROL_KEYS = CONTROL_KEYS | frozenset(("db_version",))
 def _canonical_request(context, request):
     body = json_body(request)
     form, data_query, _ = canonicalize_request(
-        context, request.form, body.get("form", {}), body.get("data_query")
+        context,
+        request.form,
+        body.get("form", {}),
+        body.get("data_query"),
+        is_endpoint=is_endpoint_request(request),
     )
     return form, data_query
 

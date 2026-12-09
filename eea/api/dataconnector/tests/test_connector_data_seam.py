@@ -2193,6 +2193,245 @@ class TestImplicitVirtualIdParameter(ConnectorDataSeamBase):
             self.assertIn("book_id = 'BK0001'", sent["query"])
 
 
+class TestVirtualContainerStoredFilters(ConnectorDataSeamBase):
+    """Verify stored filter merging and page-vs-endpoint rules for virtual contexts."""
+
+    _BOOKS_CSV = (
+        b"book_id,language,genre,title\n"
+        b"BK0001,English,Romance,Pride and Prejudice\n"
+        b"BK0002,French,Romance,Madame Bovary\n"
+        b"BK0007,English,Adventure,Moby-Dick\n"
+        b"BK0008,English,Romance,Emma\n"
+    )
+    _BOOKS_ROWS = (
+        {
+            "book_id": "BK0001",
+            "language": "English",
+            "genre": "Romance",
+            "title": "Pride and Prejudice",
+        },
+        {
+            "book_id": "BK0002",
+            "language": "French",
+            "genre": "Romance",
+            "title": "Madame Bovary",
+        },
+        {
+            "book_id": "BK0007",
+            "language": "English",
+            "genre": "Adventure",
+            "title": "Moby-Dick",
+        },
+        {
+            "book_id": "BK0008",
+            "language": "English",
+            "genre": "Romance",
+            "title": "Emma",
+        },
+    )
+
+    @staticmethod
+    def _qrow(index, value):
+        return {
+            "i": index,
+            "o": "plone.app.querystring.operation.string.is",
+            "v": [value],
+        }
+
+    def _books_responder(self, sent):
+        sql = sent.get("query", "")
+        rows = list(self._BOOKS_ROWS)
+        for col in ("book_id", "language", "genre"):
+            for val in (
+                "BK0001",
+                "BK0002",
+                "BK0007",
+                "BK0008",
+                "English",
+                "French",
+                "Romance",
+                "Adventure",
+            ):
+                if f"{col} = '{val}'" in sql:
+                    rows = [r for r in rows if r[col] == val]
+        return {"results": rows}
+
+    def test_csv_six_table_cells_page_defaults_and_payload_consistency(self):
+        container_query = [
+            self._qrow("book_id", "BK0001"),
+            self._qrow("language", "English"),
+        ]
+        container = _file_provider(
+            self._BOOKS_CSV,
+            path="/site/books",
+            data_query=container_query,
+            virtual_id_parameter="book_id",
+        )
+        virtual_query = [
+            self._qrow("language", "English"),
+            self._qrow("book_id", "BK0001"),
+        ]
+        virtual = _file_provider(
+            self._BOOKS_CSV,
+            path="/site/books/BK0001",
+            data_query=virtual_query,
+            virtual_id_parameter="book_id",
+            is_virtual=True,
+            parent=container,
+        )
+
+        # Container endpoint: drops book_id default, keeps language=English preset.
+        c_bare = connector_data_response(container, _get_request())
+        c_romance = connector_data_response(
+            container, _post_request(body={"data_query": [self._qrow("genre", "Romance")]})
+        )
+        c_bk0007 = connector_data_response(
+            container,
+            _post_request(body={"data_query": [self._qrow("book_id", "BK0007")]}),
+        )
+        c_french = connector_data_response(
+            container,
+            _post_request(body={"data_query": [self._qrow("language", "French")]}),
+        )
+        self.assertEqual(
+            c_bare["data"]["results"]["book_id"], ["BK0001", "BK0007", "BK0008"]
+        )
+        self.assertEqual(c_romance["data"]["results"]["book_id"], ["BK0001", "BK0008"])
+        self.assertEqual(c_bk0007["data"]["results"]["book_id"], ["BK0007"])
+        self.assertEqual(c_french["data"]["results"]["book_id"], ["BK0002"])
+
+        # Virtual page endpoint: keeps preset AND pins book_id=BK0001.
+        v_bare = connector_data_response(virtual, _get_request())
+        v_romance = connector_data_response(
+            virtual, _post_request(body={"data_query": [self._qrow("genre", "Romance")]})
+        )
+        v_adventure = connector_data_response(
+            virtual,
+            _post_request(body={"data_query": [self._qrow("genre", "Adventure")]}),
+        )
+        v_bk0007 = connector_data_response(
+            virtual,
+            _post_request(body={"data_query": [self._qrow("book_id", "BK0007")]}),
+        )
+        self.assertEqual(v_bare["data"]["results"]["book_id"], ["BK0001"])
+        self.assertEqual(v_romance["data"]["results"]["book_id"], ["BK0001"])
+        self.assertEqual(v_adventure["data"]["results"], {})
+        self.assertEqual(v_bk0007["data"]["results"]["book_id"], ["BK0001"])
+
+        # Container page expansion keeps ID default; POST with page's data_query matches.
+        c_page = ConnectorData(container, _get_request())(expand=True)["connector-data"]
+        c_block = connector_data_response(
+            container, _post_request(body={"data_query": container_query})
+        )
+        self.assertEqual(c_page["data"]["results"]["book_id"], ["BK0001"])
+        self.assertEqual(c_block["payload"], c_page["payload"])
+        self.assertEqual(c_block["data"], c_page["data"])
+
+        # Virtual page expansion and POST with page's data_query match.
+        v_page = ConnectorData(virtual, _get_request())(expand=True)["connector-data"]
+        v_block = connector_data_response(
+            virtual, _post_request(body={"data_query": virtual_query})
+        )
+        self.assertEqual(v_block["payload"], v_page["payload"])
+        self.assertEqual(v_block["data"], v_page["data"])
+
+    def test_discodata_six_table_cells_page_defaults_and_sql_where(self):
+        container_query = [
+            self._qrow("book_id", "BK0001"),
+            self._qrow("language", "English"),
+        ]
+        container = _discodata_provider(
+            path="/site/books",
+            parameters=["language", "genre"],
+            data_query=container_query,
+            virtual_id_parameter="book_id",
+        )
+        virtual_query = [
+            self._qrow("language", "English"),
+            self._qrow("book_id", "BK0001"),
+        ]
+        virtual = _discodata_provider(
+            path="/site/books/BK0001",
+            parameters=["language", "genre"],
+            data_query=virtual_query,
+            virtual_id_parameter="book_id",
+            is_virtual=True,
+            parent=container,
+        )
+        fake = FakeDiscodata(responder=self._books_responder)
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            c_bare = connector_data_response(container, _get_request())
+            c_romance = connector_data_response(
+                container,
+                _post_request(body={"data_query": [self._qrow("genre", "Romance")]}),
+            )
+            c_bk0007 = connector_data_response(
+                container,
+                _post_request(body={"data_query": [self._qrow("book_id", "BK0007")]}),
+            )
+            v_bare = connector_data_response(virtual, _get_request())
+            v_romance = connector_data_response(
+                virtual,
+                _post_request(body={"data_query": [self._qrow("genre", "Romance")]}),
+            )
+            v_bk0007 = connector_data_response(
+                virtual,
+                _post_request(body={"data_query": [self._qrow("book_id", "BK0007")]}),
+            )
+            c_page = ConnectorData(container, _get_request())(expand=True)[
+                "connector-data"
+            ]
+            c_block = connector_data_response(
+                container, _post_request(body={"data_query": container_query})
+            )
+
+        self.assertEqual(
+            c_bare["data"]["results"]["book_id"], ["BK0001", "BK0007", "BK0008"]
+        )
+        self.assertNotIn("book_id", fake.calls[0][1]["query"])
+        self.assertIn("language = 'English'", fake.calls[0][1]["query"])
+
+        self.assertEqual(c_romance["data"]["results"]["book_id"], ["BK0001", "BK0008"])
+        self.assertNotIn("book_id", fake.calls[1][1]["query"])
+        self.assertIn("language = 'English'", fake.calls[1][1]["query"])
+        self.assertIn("genre = 'Romance'", fake.calls[1][1]["query"])
+
+        self.assertEqual(c_bk0007["data"]["results"]["book_id"], ["BK0007"])
+        self.assertIn("book_id = 'BK0007'", fake.calls[2][1]["query"])
+        self.assertIn("language = 'English'", fake.calls[2][1]["query"])
+
+        self.assertEqual(v_bare["data"]["results"]["book_id"], ["BK0001"])
+        self.assertIn("book_id = 'BK0001'", fake.calls[3][1]["query"])
+        self.assertIn("language = 'English'", fake.calls[3][1]["query"])
+
+        self.assertEqual(v_romance["data"]["results"]["book_id"], ["BK0001"])
+        self.assertIn("book_id = 'BK0001'", fake.calls[4][1]["query"])
+        self.assertIn("language = 'English'", fake.calls[4][1]["query"])
+        self.assertIn("genre = 'Romance'", fake.calls[4][1]["query"])
+
+        # v_bk0007 shares v_bare's cache entry; c_block shares c_page's cache entry.
+        self.assertEqual(v_bk0007["data"], v_bare["data"])
+        self.assertEqual(c_page["data"]["results"]["book_id"], ["BK0001"])
+        self.assertEqual(c_block["payload"], c_page["payload"])
+        self.assertEqual(c_block["data"], c_page["data"])
+        self.assertEqual(len(fake.calls), 6)
+
+    def test_non_virtual_connector_keeps_replace_semantics(self):
+        ctx = _file_provider(
+            self._BOOKS_CSV,
+            path="/site/plain-books",
+            data_query=[self._qrow("language", "English")],
+        )
+        # Non-virtual: sending genre=Romance replaces language=English instead of merging.
+        resp = connector_data_response(
+            ctx, _post_request(body={"data_query": [self._qrow("genre", "Romance")]})
+        )
+        self.assertEqual(
+            resp["data"]["results"]["book_id"], ["BK0001", "BK0002", "BK0008"]
+        )
+
+
 def test_suite():
     """Test suite."""
     return unittest.defaultTestLoader.loadTestsFromName(__name__)
