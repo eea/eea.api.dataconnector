@@ -2283,7 +2283,8 @@ class TestVirtualContainerStoredFilters(ConnectorDataSeamBase):
         # Container endpoint: drops book_id default, keeps language=English preset.
         c_bare = connector_data_response(container, _get_request())
         c_romance = connector_data_response(
-            container, _post_request(body={"data_query": [self._qrow("genre", "Romance")]})
+            container,
+            _post_request(body={"data_query": [self._qrow("genre", "Romance")]}),
         )
         c_bk0007 = connector_data_response(
             container,
@@ -2303,7 +2304,8 @@ class TestVirtualContainerStoredFilters(ConnectorDataSeamBase):
         # Virtual page endpoint: keeps preset AND pins book_id=BK0001.
         v_bare = connector_data_response(virtual, _get_request())
         v_romance = connector_data_response(
-            virtual, _post_request(body={"data_query": [self._qrow("genre", "Romance")]})
+            virtual,
+            _post_request(body={"data_query": [self._qrow("genre", "Romance")]}),
         )
         v_adventure = connector_data_response(
             virtual,
