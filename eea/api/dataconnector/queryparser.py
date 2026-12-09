@@ -11,7 +11,7 @@ from zope.dottedname.resolve import resolve
 from eea.api.dataconnector.filterkeys import (
     effective_parameters,
     effective_required_parameters,
-    getParameters,
+    getParameters as getParameters,
     parse_filter_key,
 )
 from eea.api.dataconnector.payload import CONTROL_KEYS, canonicalize_request
