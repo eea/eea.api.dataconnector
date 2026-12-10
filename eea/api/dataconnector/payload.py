@@ -98,6 +98,7 @@ def _partition_form(merged, predicate, pinned_param=None):
     dropped = set()
     for key, value in merged.items():
         if pinned_param and parse_filter_key(key)[0] == pinned_param:
+            dropped.add(pinned_param)
             continue
         if predicate(key, value):
             form[key] = value
@@ -121,9 +122,16 @@ def _partition_data_query(
     allowed = []
     dropped = set()
     pinned_param = rules.pinned_param if rules else None
+    pinned_rows = (
+        [r for r in rules.stored if _row_index(r) == pinned_param]
+        if pinned_param
+        else ()
+    )
     for row in body_data_query or ():
         index = _row_index(row)
         if pinned_param and index == pinned_param:
+            if row not in pinned_rows:
+                dropped.add(pinned_param)
             continue
         if index and index in allowed_indexes:
             allowed.append(row)

@@ -2,10 +2,12 @@
 
 import json
 import logging
+import math
 import os
 import time
 
 import requests
+from Acquisition import aq_base
 from mo_sql_parsing import format as sql_format
 from urllib3.exceptions import ProtocolError, ReadTimeoutError
 from zope.component import adapter
@@ -22,7 +24,12 @@ from eea.api.dataconnector.interfaces import (
 from eea.api.dataconnector.filterkeys import effective_parameters
 from eea.api.dataconnector.payload import CONTROL_KEYS
 from eea.api.dataconnector.utils import parse_positive_float, parse_positive_int, timing
-from eea.api.dataconnector.queryparser import combine, getParsedSQLQuery, parseQuery
+from eea.api.dataconnector.queryparser import (
+    buildConditions,
+    combine,
+    getParsedSQLQuery,
+    parseQuery,
+)
 from eea.api.dataconnector.queryfilter import filteredData
 from eea.api.dataconnector import breaker
 from eea.api.dataconnector.exceptions import (
@@ -112,7 +119,7 @@ def _transport_error(err, started, endpoint, identity):
     )
     _log_failure(reason, time.monotonic() - started, endpoint, err)
     _trip(endpoint, identity, endpoint_wide, error)
-    return error(f"{reason} on {endpoint}")
+    return error(reason)
 
 
 def _record_answer(endpoint, identity, status):
@@ -146,13 +153,13 @@ def _rows(req, elapsed, endpoint):
             endpoint,
             req.text,
         )
-        raise BadGateway(f"Discodata answered HTTP {req.status_code} on {endpoint}")
+        raise BadGateway(f"Discodata answered HTTP {req.status_code}")
 
     try:
         payload = req.json()
     except ValueError as err:
         _log_failure("Discodata returned invalid JSON", elapsed, endpoint, req.text)
-        raise BadGateway(f"Discodata returned invalid JSON on {endpoint}") from err
+        raise BadGateway("Discodata returned invalid JSON") from err
 
     if not isinstance(payload, dict):
         _log_failure(
@@ -161,7 +168,7 @@ def _rows(req, elapsed, endpoint):
             endpoint,
             type(payload).__name__,
         )
-        raise BadGateway(f"Discodata returned an unusable payload on {endpoint}")
+        raise BadGateway("Discodata returned an unusable payload")
 
     sql_errors = payload.get("errors")
     if sql_errors:
@@ -186,9 +193,20 @@ def _rows(req, elapsed, endpoint):
             endpoint,
             type(raw_rows).__name__,
         )
-        raise BadGateway(f"Discodata returned unusable results on {endpoint}")
+        raise BadGateway("Discodata returned unusable results")
 
     return raw_rows
+
+
+def _apply_where(query, conditions):
+    if not conditions:
+        return
+    if "where" in query:
+        query["where"] = {"and": conditions + [query["where"]]}
+    elif len(conditions) > 1:
+        query["where"] = {"and": conditions}
+    else:
+        query["where"] = conditions[0]
 
 
 def _format_sql(query):
@@ -205,16 +223,41 @@ def _distinct_page_size():
     )
 
 
-def _build_distinct_sql(context, column):
+def _stored_non_id_filters(context, column):
+    raw = aq_base(context)
+    stored = getattr(raw, "data_query", None) or ()
+    excluded = {column} | set(getattr(raw, "virtual_derived_parameters", None) or ())
+    return [
+        row
+        for row in stored
+        if isinstance(row, dict) and row.get("i") and row.get("i") not in excluded
+    ]
+
+
+def _format_distinct_value(raw):
+    if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+        return str(int(raw))
+    return str(raw)
+
+
+def _build_distinct_sql(context, column, filters=None):
     try:
         parsed = getParsedSQLQuery(context, "latest")
     except Exception as err:
         raise ValueError(f"Could not parse connector SQL: {err}") from err
 
+    if not parsed or not isinstance(parsed, dict):
+        raise ValueError("Connector has no usable sql_query")
+
+    conditions = buildConditions(context, filters) if filters else []
+    is_select = "select" in parsed or "select_distinct" in parsed
+    has_group = "groupby" in parsed or "having" in parsed
+
     # Rewrite plain SELECTs in place because wrapping a `SELECT *` join in a
-    # derived table fails in SQL Server on duplicate column names; wrap compound
-    # queries (e.g. UNION) so DISTINCT and ORDER BY apply across all branches.
-    if "select" in parsed or "select_distinct" in parsed:
+    # derived table fails in SQL Server on duplicate column names; wrap grouped
+    # or compound queries (e.g. GROUP BY, HAVING, UNION) as a derived table.
+    if is_select and not has_group:
+        _apply_where(parsed, conditions)
         raw_select = parsed.get("select") or parsed.get("select_distinct")
         if isinstance(raw_select, list):
             select_items = raw_select
@@ -239,24 +282,29 @@ def _build_distinct_sql(context, column):
         parsed["orderby"] = {"value": col_expr}
         return _format_sql(parsed)
 
+    if is_select:
+        _apply_where(parsed, conditions)
     parsed.pop("orderby", None)
-    return _format_sql(
-        {
-            "select_distinct": {"value": column},
-            "from": {"value": parsed, "name": "_distinct_src"},
-            "orderby": {"value": column},
-        }
-    )
+    outer = {
+        "select_distinct": {"value": column},
+        "from": {"value": parsed, "name": "_distinct_src"},
+        "orderby": {"value": column},
+    }
+    if not is_select:
+        _apply_where(outer, conditions)
+    return _format_sql(outer)
 
 
-def distinct_column_values(context, column, max_values=None):
+def distinct_column_values(context, column, max_values=None, filters=None):
     """Return sorted distinct non-empty string values of ``column`` for a connector."""
     endpoint = getattr(context, "endpoint_url", None)
     if not endpoint:
         raise ValueError("Connector has no endpoint_url configured")
     size = _distinct_page_size()
+    if filters is None:
+        filters = _stored_non_id_filters(context, column)
 
-    formatted_query = _build_distinct_sql(context, column)
+    formatted_query = _build_distinct_sql(context, column, filters=filters)
     values = set()
     page = 1
 
@@ -266,14 +314,14 @@ def distinct_column_values(context, column, max_values=None):
         req, elapsed = _post(endpoint, identity, data)
         rows = _rows(req, elapsed, endpoint)
         if rows is None:
-            raise BadGateway(f"Discodata reported errors on {endpoint}")
+            raise BadGateway("Discodata reported errors")
 
         known_before = len(values)
         for row in rows:
             raw = row.get(column)
             if raw is None:
                 continue
-            value = str(raw)
+            value = _format_distinct_value(raw)
             if not value:
                 continue
             values.add(value)
@@ -287,7 +335,12 @@ def distinct_column_values(context, column, max_values=None):
         page += 1
 
     if not values:
-        raise BadGateway(f"Discodata returned no values for {column!r} on {endpoint}")
+        logger.warning(
+            "Discodata returned no values for %r on %s",
+            column,
+            endpoint,
+        )
+        raise BadGateway(f"Discodata returned no values for {column!r}")
 
     return sorted(values)
 
@@ -320,12 +373,7 @@ class DataProviderForConnectors:
         form = sql.get("form")
         query = sql.get("query")
 
-        if "where" in query and conditions:
-            query["where"] = {"and": conditions + [query["where"]]}
-        elif "where" not in query and len(conditions) > 1:
-            query["where"] = {"and": conditions}
-        elif len(conditions) == 1:
-            query["where"] = conditions[0]
+        _apply_where(query, conditions)
 
         data["query"] = _format_sql(query)
 

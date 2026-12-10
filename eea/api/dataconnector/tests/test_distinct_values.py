@@ -65,10 +65,8 @@ class TestDistinctColumnValues(unittest.TestCase):
             return pages[len(calls) - 1]
 
         # Request 10 per page while Discodata caps at 2: must keep paging until empty.
-        with (
-            patch(ADAPTER_POST, side_effect=fake_post),
-            patch.dict(os.environ, {"DISCODATA_DISTINCT_PAGE_SIZE": "10"}),
-        ):
+        env = patch.dict(os.environ, {"DISCODATA_DISTINCT_PAGE_SIZE": "10"})
+        with patch(ADAPTER_POST, side_effect=fake_post), env:
             values = distinct_column_values(ctx, "id_eunis")
 
         self.assertEqual(values, ["1435", "2000", "3000"])
@@ -94,10 +92,8 @@ class TestDistinctColumnValues(unittest.TestCase):
             calls.append(dict(data))
             return pages[len(calls) - 1]
 
-        with (
-            patch(ADAPTER_POST, side_effect=fake_post),
-            patch.dict(os.environ, {"DISCODATA_DISTINCT_PAGE_SIZE": "2"}),
-        ):
+        env = patch.dict(os.environ, {"DISCODATA_DISTINCT_PAGE_SIZE": "2"})
+        with patch(ADAPTER_POST, side_effect=fake_post), env:
             values = distinct_column_values(ctx, "id_eunis")
 
         self.assertEqual(values, ["A", "B"])
@@ -136,14 +132,13 @@ class TestDistinctColumnValues(unittest.TestCase):
 
     def test_raises_on_discodata_errors_answer(self):
         ctx = _connector()
-        with (
-            patch(
-                ADAPTER_POST,
-                return_value=FakeResponse(payload={"errors": ["Invalid column"]}),
-            ),
-            self.assertRaises(BadGateway),
-        ):
+        post = patch(
+            ADAPTER_POST,
+            return_value=FakeResponse(payload={"errors": ["Invalid column"]}),
+        )
+        with post, self.assertRaises(BadGateway) as caught:
             distinct_column_values(ctx, "id_eunis")
+        self.assertNotIn(ENDPOINT, str(caught.exception))
 
     def test_raises_on_empty_result_or_only_nulls(self):
         ctx = _connector()
@@ -151,12 +146,11 @@ class TestDistinctColumnValues(unittest.TestCase):
             {"results": []},
             {"results": [{"id_eunis": None}, {"id_eunis": ""}]},
         ):
-            with (
-                self.subTest(payload=payload),
-                patch(ADAPTER_POST, return_value=FakeResponse(payload=payload)),
-                self.assertRaises(BadGateway),
-            ):
-                distinct_column_values(ctx, "id_eunis")
+            with self.subTest(payload=payload):
+                post = patch(ADAPTER_POST, return_value=FakeResponse(payload=payload))
+                with post, self.assertRaises(BadGateway) as caught:
+                    distinct_column_values(ctx, "id_eunis")
+                self.assertNotIn(ENDPOINT, str(caught.exception))
 
     def test_raises_on_transport_timeout_non_2xx_and_malformed_answers(self):
         ctx = _connector()
@@ -182,8 +176,9 @@ class TestDistinctColumnValues(unittest.TestCase):
                     patcher = patch(ADAPTER_POST, side_effect=outcome)
                 else:
                     patcher = patch(ADAPTER_POST, return_value=outcome)
-                with patcher, self.assertRaises(expected_exc):
+                with patcher, self.assertRaises(expected_exc) as caught:
                     distinct_column_values(ctx, "id_eunis")
+                self.assertNotIn(ENDPOINT, str(caught.exception))
 
     def test_connection_error_trips_endpoint_breaker(self):
         ctx = _connector()
@@ -210,11 +205,9 @@ class TestDistinctColumnValues(unittest.TestCase):
             calls.append(dict(data))
             return pages[len(calls) - 1]
 
-        with (
-            patch(ADAPTER_POST, side_effect=fake_post),
-            patch.dict(os.environ, {"DISCODATA_DISTINCT_PAGE_SIZE": "2"}),
-            self.assertRaises(ValueError),
-        ):
+        post = patch(ADAPTER_POST, side_effect=fake_post)
+        env = patch.dict(os.environ, {"DISCODATA_DISTINCT_PAGE_SIZE": "2"})
+        with post, env, self.assertRaises(ValueError):
             distinct_column_values(ctx, "id_eunis", max_values=3)
 
         self.assertEqual(len(calls), 2)
@@ -225,8 +218,42 @@ class TestDistinctColumnValues(unittest.TestCase):
                 distinct_column_values(_connector(sql_query=""), "id_eunis")
             with self.assertRaises(ValueError):
                 distinct_column_values(_connector(endpoint_url=""), "id_eunis")
+            parsed_none = patch(
+                "eea.api.dataconnector.adapter.getParsedSQLQuery", return_value=None
+            )
+            with parsed_none, self.assertRaises(ValueError):
+                distinct_column_values(_connector(sql_query="SELECT 1"), "id_eunis")
 
         self.assertEqual(mock_post.call_count, 0)
+
+    def test_wraps_groupby_and_having_queries_as_derived_table(self):
+        grouped = _connector(
+            sql_query=(
+                "SELECT id_eunis, COUNT(*) AS cnt FROM species GROUP BY id_eunis"
+            )
+        )
+        having = _connector(
+            sql_query=(
+                "SELECT id_eunis, COUNT(*) AS cnt FROM species "
+                "GROUP BY id_eunis HAVING COUNT(*) > 1"
+            )
+        )
+        queries = []
+
+        def fake_post(endpoint, data=None, timeout=None):
+            queries.append(data["query"])
+            if data["p"] > 1:
+                return FakeResponse(payload={"results": []})
+            return FakeResponse(payload={"results": [{"id_eunis": 1435.0}]})
+
+        with patch(ADAPTER_POST, side_effect=fake_post):
+            self.assertEqual(distinct_column_values(grouped, "id_eunis"), ["1435"])
+            self.assertEqual(distinct_column_values(having, "id_eunis"), ["1435"])
+
+        self.assertIn("SELECT DISTINCT id_eunis FROM (", queries[0])
+        self.assertIn("GROUP BY id_eunis", queries[0])
+        self.assertIn("SELECT DISTINCT id_eunis FROM (", queries[2])
+        self.assertIn("HAVING COUNT(*) > 1", queries[2])
 
 
 def test_suite():
