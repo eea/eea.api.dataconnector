@@ -3,6 +3,15 @@ Changelog
 
 13.1-dev0 - (unreleased)
 ---------------------------
+* Fix: Match numeric cells against string candidates via canonical number text
+  in ``queryfilter`` (and format integral floats as integers in
+  ``distinct_column_values``), return empty results on CSV virtual pages when
+  the pinned ID column is absent, wrap ``GROUP BY``/``HAVING`` and guard empty
+  SQL in ``_build_distinct_sql``, apply stored non-ID filters during distinct
+  value queries, log dropped pinned-ID overrides, omit upstream endpoint URLs
+  from public ``BadGateway``/``GatewayTimeout`` messages, and declare the
+  ``eea-dataconnector-virtual-ids`` ZCML feature - refs #310349
+  [eea]
 * Feature: Merge stored ``data_query`` presets with request filters on virtual
   containers and virtual pages (contexts with ``virtual_id_parameter``):
   ``@connector-data`` endpoints drop the container's ID default while keeping
