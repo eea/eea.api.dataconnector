@@ -42,10 +42,38 @@ def _filter_rows(form, excluded_keys=CONTROL_KEYS):
     )
 
 
+def buildConditions(context, data_query, parameters=None):
+    """Build mo-sql-parsing WHERE condition dicts for declared rows in ``data_query``."""
+    parameters = effective_parameters(context) if parameters is None else parameters
+    if not parameters or not data_query:
+        return []
+    reg = getUtility(IRegistry)
+    collate = getattr(context, "collate", None)
+    conditions = []
+    for row in data_query:
+        index = row.get("i", None)
+        if index not in parameters:
+            continue
+        operator = row.get("o", None)
+        value = row.get("v", None)
+        table = parameters.get(index)
+        function_path = operator
+        if "eea.api.dataconnector.queryparser" not in operator:
+            function_path = reg["%s.operation" % operator].replace(
+                "plone.app.querystring", "eea.api.dataconnector"
+            )
+        parsed_row = Row(index=index, values=value, table=table, collate=collate)
+        parser = resolve(function_path)
+        condition = parser(parsed_row)
+        if condition:
+            if isinstance(condition, list):
+                condition = {"and": condition}
+            conditions.append(condition)
+    return conditions
+
+
 def parseQuery(context, request):
     """parse query"""
-    reg = getUtility(IRegistry)
-    conditions = []
     form, data_query = _canonical_request(context, request)
     parameters = effective_parameters(context)
     form_data_query = _filter_rows(form, _DISCODATA_CONTROL_KEYS)
@@ -53,7 +81,6 @@ def parseQuery(context, request):
     db_version = form.get("db_version") or "latest"
     sql_parsed = getParsedSQLQuery(context, db_version)
     required_parameters = effective_required_parameters(context)
-    collate = context.collate
     # Get indexes
     __data_query = []
     __indexes = []
@@ -71,23 +98,7 @@ def parseQuery(context, request):
     if not hasRequiredParameters(required_parameters, __indexes):
         return None
 
-    for row in __data_query:
-        operator = row.get("o", None)
-        index = row.get("i", None)
-        value = row.get("v", None)
-        table = parameters.get(index) if parameters else None
-        function_path = operator
-        if "eea.api.dataconnector.queryparser" not in operator:
-            function_path = reg["%s.operation" % operator].replace(
-                "plone.app.querystring", "eea.api.dataconnector"
-            )
-        row = Row(index=index, values=value, table=table, collate=collate)
-        parser = resolve(function_path)
-        condition = parser(row)
-        if condition:
-            if isinstance(condition, list):
-                condition = {"and": condition}
-            conditions.append(condition)
+    conditions = buildConditions(context, __data_query, parameters=parameters)
 
     return {
         "query": sql_parsed,
