@@ -3,6 +3,52 @@ Changelog
 
 13.1-dev0 - (unreleased)
 ---------------------------
+* Fix: Move the ``eea-dataconnector-virtual-ids`` ZCML feature into
+  ``meta.zcml`` (included from ``configure.zcml``), reject non-dict/empty/
+  multi-statement parsed SQL with ``ValueError`` across connector execution
+  and distinct refresh, use unqualified column names on outer ``UNION``
+  ``WHERE`` filters, and warn on undeclared stored filters during distinct
+  refresh - refs #310349
+  [eea]
+* Fix: Match numeric cells against string candidates via canonical number text
+  in ``queryfilter`` (and format integral floats as integers in
+  ``distinct_column_values``), return empty results on CSV virtual pages when
+  the pinned ID column is absent, wrap ``GROUP BY``/``HAVING`` and guard empty
+  SQL in ``_build_distinct_sql``, apply stored non-ID filters during distinct
+  value queries, log dropped pinned-ID overrides, omit upstream endpoint URLs
+  from public ``BadGateway``/``GatewayTimeout`` messages, and declare the
+  ``eea-dataconnector-virtual-ids`` ZCML feature - refs #310349
+  [eea]
+* Feature: Merge stored ``data_query`` presets with request filters on virtual
+  containers and virtual pages (contexts with ``virtual_id_parameter``):
+  ``@connector-data`` endpoints drop the container's ID default while keeping
+  other stored presets, request filters add or replace by index except the
+  pinned virtual ID on virtual pages, and page expansions keep all stored
+  filters including the ID default. Note for IED: this changes stored-filter
+  handling on the ``facility`` virtual container while leaving non-virtual
+  connector pages unchanged - refs #310349
+  [eea]
+* Fix: Omit the empty ``data`` placeholder from unexpanded ``connector-data``
+  component responses (return ``@id``, ``path``, and ``payload`` only) so
+  ``volto-datablocks`` does not cache an empty result and suppress its own
+  fetch - refs #310349
+  [eea]
+* Fix: Pin the virtual page's own ``virtual_id_parameter`` row in canonical
+  ``data_query`` (dropping request filters for that index) for both Discodata
+  and CSV/file providers so callers can add filters without replacing or
+  removing the virtual ID - refs #310349
+  [eea]
+* Feature: Add public ``distinct_column_values`` helper in
+  ``eea.api.dataconnector.adapter`` to fetch paged distinct column values from
+  a connector's SQL reusing Discodata timeouts and circuit breakers -
+  refs #310349
+  [eea]
+* Feature: Treat a virtual container's ``virtual_id_parameter`` as an
+  implicitly declared parameter for SQL filtering and the ``@connector-data``
+  cache key (with explicit ``table*param`` declarations winning), and require
+  it on virtual pages while keeping it optional on the container itself -
+  refs #310349
+  [eea]
 * Fix: Allow-list ``@connector-data`` request parameters per provider type
   (declared ``parameters``, ``p``, ``nrOfHits``, and conditional
   ``db_version`` for Discodata; CSV header columns, ``p``, and ``nrOfHits``

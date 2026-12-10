@@ -128,6 +128,7 @@ def _discodata_provider(
     readme="",
     endpoint_url=ENDPOINT,
     modified="2026-12-01T00:00:00Z",
+    virtual_id_parameter=None,
     is_virtual=False,
     parent=None,
 ):
@@ -141,6 +142,8 @@ def _discodata_provider(
     ctx.readme = readme
     ctx.endpoint_url = endpoint_url
     ctx.modified = lambda: modified
+    if virtual_id_parameter is not None:
+        ctx.virtual_id_parameter = virtual_id_parameter
     if parent is not None:
         return ctx.__of__(parent)
     return ctx
@@ -151,12 +154,19 @@ def _file_provider(
     path="/site/file-provider",
     data_query=None,
     modified="2026-12-01T00:00:00Z",
+    virtual_id_parameter=None,
+    is_virtual=False,
+    parent=None,
 ):
-    ctx = ProviderContext(path=path)
+    ctx = ProviderContext(path=path, is_virtual=is_virtual)
     alsoProvides(ctx, IFileDataProvider)
     ctx.file = SimpleNamespace(data=csv_bytes)
     ctx.data_query = data_query
     ctx.modified = lambda: modified
+    if virtual_id_parameter is not None:
+        ctx.virtual_id_parameter = virtual_id_parameter
+    if parent is not None:
+        return ctx.__of__(parent)
     return ctx
 
 
@@ -1868,6 +1878,654 @@ class TestEchoedDbVersion(ConnectorDataSeamBase):
         )
         self.assertEqual(ver_b["data"], ver_a["data"])
         self.assertEqual(omitted["data"], ver_a["data"])
+
+
+class TestImplicitVirtualIdParameter(ConnectorDataSeamBase):
+    """Verify implicit virtual_id_parameter declaration, caching and requirement."""
+
+    def _rows_by_id(self, sent):
+        sql = sent.get("query", "")
+        if "'1435'" in sql:
+            return {"results": [{"id_eunis": "1435", "name": "Lynx"}]}
+        if "'2000'" in sql:
+            return {"results": [{"id_eunis": "2000", "name": "Wolf"}]}
+        return {
+            "results": [
+                {"id_eunis": "1435", "name": "Lynx"},
+                {"id_eunis": "2000", "name": "Wolf"},
+            ]
+        }
+
+    def test_virtual_page_filters_and_caches_with_undeclared_virtual_id_parameter(self):
+        parent = ProviderContext(path="/site/species")
+        ctx_a = _discodata_provider(
+            path="/site/species/1435",
+            parameters=[],
+            virtual_id_parameter="id_eunis",
+            is_virtual=True,
+            parent=parent,
+        )
+        ctx_b = _discodata_provider(
+            path="/site/species/2000",
+            parameters=[],
+            virtual_id_parameter="id_eunis",
+            is_virtual=True,
+            parent=parent,
+        )
+        fake = FakeDiscodata(responder=self._rows_by_id)
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp_a = connector_data_response(ctx_a, _get_request({"id_eunis": "1435"}))
+            resp_b = connector_data_response(ctx_b, _get_request({"id_eunis": "2000"}))
+            resp_a_cached = connector_data_response(
+                ctx_a, _get_request({"id_eunis": "1435"})
+            )
+
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("id_eunis = '1435'", fake.calls[0][1]["query"])
+        self.assertIn("id_eunis = '2000'", fake.calls[1][1]["query"])
+        self.assertEqual(
+            resp_a["data"]["results"], {"id_eunis": ["1435"], "name": ["Lynx"]}
+        )
+        self.assertEqual(
+            resp_b["data"]["results"], {"id_eunis": ["2000"], "name": ["Wolf"]}
+        )
+        self.assertEqual(resp_a_cached["data"], resp_a["data"])
+
+    def test_explicit_table_qualified_parameter_wins_over_implicit_virtual_id(self):
+        parent = ProviderContext(path="/site/species")
+        ctx = _discodata_provider(
+            path="/site/species/1435",
+            sql_query="SELECT s.* FROM species s",
+            parameters=["s*id_eunis"],
+            virtual_id_parameter="id_eunis",
+            is_virtual=True,
+            parent=parent,
+        )
+        fake = FakeDiscodata(responder=self._rows_by_id)
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            connector_data_response(ctx, _get_request({"id_eunis": "1435"}))
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("s.id_eunis = '1435'", fake.calls[0][1]["query"])
+
+    def test_virtual_page_requires_virtual_id_parameter_while_container_keeps_it_optional(
+        self,
+    ):
+        container = _discodata_provider(
+            path="/site/species",
+            parameters=[],
+            virtual_id_parameter="id_eunis",
+        )
+        virtual = _discodata_provider(
+            path="/site/species/1435",
+            parameters=[],
+            virtual_id_parameter="id_eunis",
+            is_virtual=True,
+            parent=container,
+        )
+        fake = FakeDiscodata(responder=self._rows_by_id)
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            missing = connector_data_response(virtual, _get_request())
+            container_bare = connector_data_response(container, _get_request())
+            container_a = connector_data_response(
+                container, _get_request({"id_eunis": "1435"})
+            )
+            container_b = connector_data_response(
+                container, _get_request({"id_eunis": "2000"})
+            )
+
+        self.assertEqual(missing["data"]["results"], {})
+        self.assertEqual(len(fake.calls), 3)
+        self.assertNotIn("WHERE", fake.calls[0][1]["query"])
+        self.assertEqual(
+            container_bare["data"]["results"],
+            {"id_eunis": ["1435", "2000"], "name": ["Lynx", "Wolf"]},
+        )
+        self.assertEqual(
+            container_a["data"]["results"], {"id_eunis": ["1435"], "name": ["Lynx"]}
+        )
+        self.assertEqual(
+            container_b["data"]["results"], {"id_eunis": ["2000"], "name": ["Wolf"]}
+        )
+
+    def test_unexpanded_connector_data_omits_data_placeholder(self):
+        ctx = _discodata_provider(parameters=["country"])
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            unexpanded = ConnectorData(ctx, _get_request({"country": "DE"}))(
+                expand=False
+            )["connector-data"]
+            expanded = ConnectorData(ctx, _get_request({"country": "DE"}))(expand=True)[
+                "connector-data"
+            ]
+
+        self.assertEqual(len(fake.calls), 1)
+        self.assertNotIn("data", unexpanded)
+        self.assertEqual(set(unexpanded.keys()), {"@id", "path", "payload"})
+        self.assertEqual(expanded["data"]["results"], {"country": ["DE"]})
+
+    def test_virtual_id_is_pinned_for_file_provider_requests(self):
+        csv_blob = (
+            b"book_id,title,genre\n"
+            b"BK0001,Pride and Prejudice,Romance\n"
+            b"BK0002,Moby-Dick,Adventure\n"
+        )
+        parent = ProviderContext(path="/site/books")
+        stored_id = {
+            "i": "book_id",
+            "o": "plone.app.querystring.operation.string.is",
+            "v": ["BK0001"],
+        }
+        ctx = _file_provider(
+            csv_blob,
+            path="/site/books/BK0001",
+            data_query=[stored_id],
+            virtual_id_parameter="book_id",
+            is_virtual=True,
+            parent=parent,
+        )
+
+        romance = connector_data_response(
+            ctx,
+            _post_request(
+                body={
+                    "data_query": [
+                        {
+                            "i": "genre",
+                            "o": "plone.app.querystring.operation.string.is",
+                            "v": ["Romance"],
+                        }
+                    ]
+                }
+            ),
+        )
+        adventure = connector_data_response(
+            ctx,
+            _post_request(
+                body={
+                    "data_query": [
+                        {
+                            "i": "genre",
+                            "o": "plone.app.querystring.operation.string.is",
+                            "v": ["Adventure"],
+                        }
+                    ]
+                }
+            ),
+        )
+        other_id = connector_data_response(
+            ctx,
+            _post_request(
+                body={
+                    "data_query": [
+                        {
+                            "i": "book_id",
+                            "o": "plone.app.querystring.operation.string.is",
+                            "v": ["BK0002"],
+                        }
+                    ]
+                }
+            ),
+        )
+        other_id_form = connector_data_response(
+            ctx, _post_request(body={"form": {"book_id": "BK0002"}})
+        )
+        bare = connector_data_response(ctx, _post_request(body={}))
+
+        self.assertEqual(
+            romance["data"]["results"],
+            {
+                "book_id": ["BK0001"],
+                "title": ["Pride and Prejudice"],
+                "genre": ["Romance"],
+            },
+        )
+        self.assertEqual(adventure["data"]["results"], {})
+        self.assertEqual(other_id["data"]["results"], romance["data"]["results"])
+        self.assertEqual(other_id_form["data"]["results"], romance["data"]["results"])
+        self.assertEqual(bare["data"]["results"], romance["data"]["results"])
+
+    def test_virtual_id_is_pinned_for_discodata_provider_requests(self):
+        parent = ProviderContext(path="/site/books")
+        stored_id = {
+            "i": "book_id",
+            "o": "plone.app.querystring.operation.string.is",
+            "v": ["BK0001"],
+        }
+        ctx = _discodata_provider(
+            path="/site/books/BK0001",
+            parameters=["genre"],
+            data_query=[stored_id],
+            virtual_id_parameter="book_id",
+            is_virtual=True,
+            parent=parent,
+        )
+
+        def _responder(sent):
+            sql = sent.get("query", "")
+            rows = [
+                {
+                    "book_id": "BK0001",
+                    "title": "Pride and Prejudice",
+                    "genre": "Romance",
+                },
+                {"book_id": "BK0002", "title": "Moby-Dick", "genre": "Adventure"},
+            ]
+            if "'BK0001'" in sql:
+                rows = [r for r in rows if r["book_id"] == "BK0001"]
+            elif "'BK0002'" in sql:
+                rows = [r for r in rows if r["book_id"] == "BK0002"]
+            if "'Romance'" in sql:
+                rows = [r for r in rows if r["genre"] == "Romance"]
+            elif "'Adventure'" in sql:
+                rows = [r for r in rows if r["genre"] == "Adventure"]
+            return {"results": rows}
+
+        fake = FakeDiscodata(responder=_responder)
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            romance = connector_data_response(
+                ctx,
+                _post_request(
+                    body={
+                        "data_query": [
+                            {
+                                "i": "genre",
+                                "o": "plone.app.querystring.operation.string.is",
+                                "v": ["Romance"],
+                            }
+                        ]
+                    }
+                ),
+            )
+            adventure = connector_data_response(
+                ctx,
+                _post_request(
+                    body={
+                        "data_query": [
+                            {
+                                "i": "genre",
+                                "o": "plone.app.querystring.operation.string.is",
+                                "v": ["Adventure"],
+                            }
+                        ]
+                    }
+                ),
+            )
+            other_id = connector_data_response(
+                ctx,
+                _post_request(
+                    body={
+                        "data_query": [
+                            {
+                                "i": "book_id",
+                                "o": "plone.app.querystring.operation.string.is",
+                                "v": ["BK0002"],
+                            }
+                        ]
+                    }
+                ),
+            )
+            other_id_form = connector_data_response(
+                ctx, _post_request(body={"form": {"book_id": "BK0002"}})
+            )
+            bare = connector_data_response(ctx, _post_request(body={}))
+
+        self.assertEqual(
+            romance["data"]["results"],
+            {
+                "book_id": ["BK0001"],
+                "title": ["Pride and Prejudice"],
+                "genre": ["Romance"],
+            },
+        )
+        self.assertEqual(adventure["data"]["results"], {})
+        self.assertEqual(other_id["data"]["results"], romance["data"]["results"])
+        self.assertEqual(other_id_form["data"]["results"], romance["data"]["results"])
+        self.assertEqual(bare["data"]["results"], romance["data"]["results"])
+        # other_id, other_id_form and bare share the same cache entry.
+        self.assertEqual(len(fake.calls), 3)
+        for _, sent in fake.calls:
+            self.assertIn("book_id = 'BK0001'", sent["query"])
+
+
+class TestVirtualContainerStoredFilters(ConnectorDataSeamBase):
+    """Verify stored filter merging and page-vs-endpoint rules for virtual contexts."""
+
+    _BOOKS_CSV = (
+        b"book_id,language,genre,title\n"
+        b"BK0001,English,Romance,Pride and Prejudice\n"
+        b"BK0002,French,Romance,Madame Bovary\n"
+        b"BK0007,English,Adventure,Moby-Dick\n"
+        b"BK0008,English,Romance,Emma\n"
+    )
+    _BOOKS_ROWS = (
+        {
+            "book_id": "BK0001",
+            "language": "English",
+            "genre": "Romance",
+            "title": "Pride and Prejudice",
+        },
+        {
+            "book_id": "BK0002",
+            "language": "French",
+            "genre": "Romance",
+            "title": "Madame Bovary",
+        },
+        {
+            "book_id": "BK0007",
+            "language": "English",
+            "genre": "Adventure",
+            "title": "Moby-Dick",
+        },
+        {
+            "book_id": "BK0008",
+            "language": "English",
+            "genre": "Romance",
+            "title": "Emma",
+        },
+    )
+
+    @staticmethod
+    def _qrow(index, value):
+        return {
+            "i": index,
+            "o": "plone.app.querystring.operation.string.is",
+            "v": [value],
+        }
+
+    def _books_responder(self, sent):
+        sql = sent.get("query", "")
+        rows = list(self._BOOKS_ROWS)
+        for col in ("book_id", "language", "genre"):
+            for val in (
+                "BK0001",
+                "BK0002",
+                "BK0007",
+                "BK0008",
+                "English",
+                "French",
+                "Romance",
+                "Adventure",
+            ):
+                if f"{col} = '{val}'" in sql:
+                    rows = [r for r in rows if r[col] == val]
+        return {"results": rows}
+
+    def test_csv_six_table_cells_page_defaults_and_payload_consistency(self):
+        container_query = [
+            self._qrow("book_id", "BK0001"),
+            self._qrow("language", "English"),
+        ]
+        container = _file_provider(
+            self._BOOKS_CSV,
+            path="/site/books",
+            data_query=container_query,
+            virtual_id_parameter="book_id",
+        )
+        virtual_query = [
+            self._qrow("language", "English"),
+            self._qrow("book_id", "BK0001"),
+        ]
+        virtual = _file_provider(
+            self._BOOKS_CSV,
+            path="/site/books/BK0001",
+            data_query=virtual_query,
+            virtual_id_parameter="book_id",
+            is_virtual=True,
+            parent=container,
+        )
+
+        # Container endpoint: drops book_id default, keeps language=English preset.
+        c_bare = connector_data_response(container, _get_request())
+        c_romance = connector_data_response(
+            container,
+            _post_request(body={"data_query": [self._qrow("genre", "Romance")]}),
+        )
+        c_bk0007 = connector_data_response(
+            container,
+            _post_request(body={"data_query": [self._qrow("book_id", "BK0007")]}),
+        )
+        c_french = connector_data_response(
+            container,
+            _post_request(body={"data_query": [self._qrow("language", "French")]}),
+        )
+        self.assertEqual(
+            c_bare["data"]["results"]["book_id"], ["BK0001", "BK0007", "BK0008"]
+        )
+        self.assertEqual(c_romance["data"]["results"]["book_id"], ["BK0001", "BK0008"])
+        self.assertEqual(c_bk0007["data"]["results"]["book_id"], ["BK0007"])
+        self.assertEqual(c_french["data"]["results"]["book_id"], ["BK0002"])
+
+        # Virtual page endpoint: keeps preset AND pins book_id=BK0001.
+        v_bare = connector_data_response(virtual, _get_request())
+        v_romance = connector_data_response(
+            virtual,
+            _post_request(body={"data_query": [self._qrow("genre", "Romance")]}),
+        )
+        v_adventure = connector_data_response(
+            virtual,
+            _post_request(body={"data_query": [self._qrow("genre", "Adventure")]}),
+        )
+        v_bk0007 = connector_data_response(
+            virtual,
+            _post_request(body={"data_query": [self._qrow("book_id", "BK0007")]}),
+        )
+        self.assertEqual(v_bare["data"]["results"]["book_id"], ["BK0001"])
+        self.assertEqual(v_romance["data"]["results"]["book_id"], ["BK0001"])
+        self.assertEqual(v_adventure["data"]["results"], {})
+        self.assertEqual(v_bk0007["data"]["results"]["book_id"], ["BK0001"])
+
+        # Container page expansion keeps ID default; POST with page's data_query matches.
+        c_page = ConnectorData(container, _get_request())(expand=True)["connector-data"]
+        c_block = connector_data_response(
+            container, _post_request(body={"data_query": container_query})
+        )
+        self.assertEqual(c_page["data"]["results"]["book_id"], ["BK0001"])
+        self.assertEqual(c_block["payload"], c_page["payload"])
+        self.assertEqual(c_block["data"], c_page["data"])
+
+        # Virtual page expansion and POST with page's data_query match.
+        v_page = ConnectorData(virtual, _get_request())(expand=True)["connector-data"]
+        v_block = connector_data_response(
+            virtual, _post_request(body={"data_query": virtual_query})
+        )
+        self.assertEqual(v_block["payload"], v_page["payload"])
+        self.assertEqual(v_block["data"], v_page["data"])
+
+    def test_discodata_six_table_cells_page_defaults_and_sql_where(self):
+        container_query = [
+            self._qrow("book_id", "BK0001"),
+            self._qrow("language", "English"),
+        ]
+        container = _discodata_provider(
+            path="/site/books",
+            parameters=["language", "genre"],
+            data_query=container_query,
+            virtual_id_parameter="book_id",
+        )
+        virtual_query = [
+            self._qrow("language", "English"),
+            self._qrow("book_id", "BK0001"),
+        ]
+        virtual = _discodata_provider(
+            path="/site/books/BK0001",
+            parameters=["language", "genre"],
+            data_query=virtual_query,
+            virtual_id_parameter="book_id",
+            is_virtual=True,
+            parent=container,
+        )
+        fake = FakeDiscodata(responder=self._books_responder)
+
+        with patch(ADAPTER_POST, side_effect=fake):
+            c_bare = connector_data_response(container, _get_request())
+            c_romance = connector_data_response(
+                container,
+                _post_request(body={"data_query": [self._qrow("genre", "Romance")]}),
+            )
+            c_bk0007 = connector_data_response(
+                container,
+                _post_request(body={"data_query": [self._qrow("book_id", "BK0007")]}),
+            )
+            v_bare = connector_data_response(virtual, _get_request())
+            v_romance = connector_data_response(
+                virtual,
+                _post_request(body={"data_query": [self._qrow("genre", "Romance")]}),
+            )
+            v_bk0007 = connector_data_response(
+                virtual,
+                _post_request(body={"data_query": [self._qrow("book_id", "BK0007")]}),
+            )
+            c_page = ConnectorData(container, _get_request())(expand=True)[
+                "connector-data"
+            ]
+            c_block = connector_data_response(
+                container, _post_request(body={"data_query": container_query})
+            )
+
+        self.assertEqual(
+            c_bare["data"]["results"]["book_id"], ["BK0001", "BK0007", "BK0008"]
+        )
+        self.assertNotIn("book_id", fake.calls[0][1]["query"])
+        self.assertIn("language = 'English'", fake.calls[0][1]["query"])
+
+        self.assertEqual(c_romance["data"]["results"]["book_id"], ["BK0001", "BK0008"])
+        self.assertNotIn("book_id", fake.calls[1][1]["query"])
+        self.assertIn("language = 'English'", fake.calls[1][1]["query"])
+        self.assertIn("genre = 'Romance'", fake.calls[1][1]["query"])
+
+        self.assertEqual(c_bk0007["data"]["results"]["book_id"], ["BK0007"])
+        self.assertIn("book_id = 'BK0007'", fake.calls[2][1]["query"])
+        self.assertIn("language = 'English'", fake.calls[2][1]["query"])
+
+        self.assertEqual(v_bare["data"]["results"]["book_id"], ["BK0001"])
+        self.assertIn("book_id = 'BK0001'", fake.calls[3][1]["query"])
+        self.assertIn("language = 'English'", fake.calls[3][1]["query"])
+
+        self.assertEqual(v_romance["data"]["results"]["book_id"], ["BK0001"])
+        self.assertIn("book_id = 'BK0001'", fake.calls[4][1]["query"])
+        self.assertIn("language = 'English'", fake.calls[4][1]["query"])
+        self.assertIn("genre = 'Romance'", fake.calls[4][1]["query"])
+
+        # v_bk0007 shares v_bare's cache entry; c_block shares c_page's cache entry.
+        self.assertEqual(v_bk0007["data"], v_bare["data"])
+        self.assertEqual(c_page["data"]["results"]["book_id"], ["BK0001"])
+        self.assertEqual(c_block["payload"], c_page["payload"])
+        self.assertEqual(c_block["data"], c_page["data"])
+        self.assertEqual(len(fake.calls), 6)
+
+    def test_non_virtual_connector_keeps_replace_semantics(self):
+        ctx = _file_provider(
+            self._BOOKS_CSV,
+            path="/site/plain-books",
+            data_query=[self._qrow("language", "English")],
+        )
+        # Non-virtual: sending genre=Romance replaces language=English instead of merging.
+        resp = connector_data_response(
+            ctx, _post_request(body={"data_query": [self._qrow("genre", "Romance")]})
+        )
+        self.assertEqual(
+            resp["data"]["results"]["book_id"], ["BK0001", "BK0002", "BK0008"]
+        )
+
+    def test_numeric_vs_string_matching_for_virtual_page_int_column_and_edge_cases(
+        self,
+    ):
+        from eea.api.dataconnector.queryfilter import _matches
+
+        self.assertTrue(_matches(5, "5"))
+        self.assertTrue(_matches("5", 5))
+        self.assertTrue(_matches(5.0, "5"))
+        self.assertTrue(_matches(5.5, "5.5"))
+        self.assertFalse(_matches(5, "05"))
+        self.assertFalse(_matches(5, "5.0"))
+        self.assertFalse(_matches("05", 5))
+        self.assertFalse(_matches("5.0", 5))
+        self.assertFalse(_matches(True, 1))
+        self.assertFalse(_matches(True, "1"))
+        self.assertFalse(_matches(False, "0"))
+        self.assertFalse(_matches(None, "None"))
+        self.assertTrue(_matches(None, [None]))
+        self.assertTrue(_matches(True, [True]))
+
+        parent = ProviderContext(path="/site/species")
+        virtual = _discodata_provider(
+            path="/site/species/1435",
+            data_query=[self._qrow("id_eunis", "1435")],
+            virtual_id_parameter="id_eunis",
+            is_virtual=True,
+            parent=parent,
+        )
+        fake = FakeDiscodata(
+            rows=[
+                {"id_eunis": 1435, "name": "Lynx lynx"},
+                {"id_eunis": 2000, "name": "Canis lupus"},
+            ]
+        )
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(virtual, _get_request())
+
+        self.assertEqual(
+            resp["data"]["results"],
+            {"id_eunis": [1435], "name": ["Lynx lynx"]},
+        )
+
+    def test_csv_virtual_page_with_missing_id_column_returns_empty_not_whole_file(self):
+        parent = ProviderContext(path="/site/books")
+        virtual = _file_provider(
+            self._BOOKS_CSV,
+            path="/site/books/BK0001",
+            data_query=[self._qrow("missing_col", "BK0001")],
+            virtual_id_parameter="missing_col",
+            is_virtual=True,
+            parent=parent,
+        )
+        resp = connector_data_response(virtual, _get_request())
+        self.assertEqual(resp["data"]["results"], {})
+
+    def test_dropped_pinned_id_override_is_logged(self):
+        parent = ProviderContext(path="/site/books")
+        virtual = _file_provider(
+            self._BOOKS_CSV,
+            path="/site/books/BK0001",
+            data_query=[self._qrow("book_id", "BK0001")],
+            virtual_id_parameter="book_id",
+            is_virtual=True,
+            parent=parent,
+        )
+        with self.assertLogs("eea.api.dataconnector.payload", level="DEBUG") as logs:
+            connector_data_response(
+                virtual,
+                _post_request(body={"data_query": [self._qrow("book_id", "BK0007")]}),
+            )
+        self.assertTrue(
+            any("book_id" in rec.getMessage() for rec in logs.records),
+            logs.output,
+        )
+
+    def test_whitespace_and_multi_statement_sql_raise_value_error(self):
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+        for bad_sql in ("   ", "SELECT 1; SELECT 2"):
+            ctx = _discodata_provider(path="/site/bad-sql", sql_query=bad_sql)
+            with patch(ADAPTER_POST, side_effect=fake), self.assertRaises(ValueError):
+                connector_data_response(ctx, _get_request())
+
+        list_ctx = _discodata_provider(path="/site/list-sql", sql_query="SELECT 1")
+        list_parse = patch(
+            "eea.api.dataconnector.queryparser.getParsedSQLQuery",
+            return_value=[{"select": 1}, {"select": 2}],
+        )
+        with patch(ADAPTER_POST, side_effect=fake), list_parse, self.assertRaises(
+            ValueError
+        ):
+            connector_data_response(list_ctx, _get_request())
+
+        self.assertEqual(fake.calls, [])
 
 
 def test_suite():

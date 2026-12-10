@@ -3,10 +3,15 @@
 import json
 import logging
 import re
+from typing import NamedTuple
 
 from Acquisition import aq_base
 
-from eea.api.dataconnector.filterkeys import getParameters, parse_filter_key
+from eea.api.dataconnector.filterkeys import (
+    effective_parameters,
+    parse_filter_key,
+    virtual_id_parameter,
+)
 from eea.api.dataconnector.providers import file_headers, provider_kind
 from eea.api.dataconnector.utils import BoundedCache, parse_positive_int
 
@@ -16,8 +21,28 @@ CONTROL_KEYS = frozenset(("p", "nrOfHits"))
 SET_OPERATORS = frozenset(("in", "nin"))
 
 _DB_VERSION_RE = re.compile(r"[A-Za-z0-9_]+")
+_ENDPOINT_REQUEST_ATTR = "_connector_data_endpoint"
+_FILTER_CONTROL_KEYS = CONTROL_KEYS | frozenset(("db_version",))
 _WARNED_DROPS_MAX = 2048
 _warned_drops = BoundedCache(_WARNED_DROPS_MAX)
+
+
+class _VirtualFilterRules(NamedTuple):
+    is_virtual_ctx: bool
+    pinned_param: object
+    drop_param: object
+    stored: list
+
+
+def mark_endpoint_request(request):
+    """Mark ``request`` as an explicit ``@connector-data`` service request."""
+    if hasattr(request, "__dict__"):
+        setattr(request, _ENDPOINT_REQUEST_ATTR, True)
+
+
+def is_endpoint_request(request):
+    """Return True when ``request`` was marked by a ``@connector-data`` service."""
+    return bool(getattr(request, _ENDPOINT_REQUEST_ATTR, False))
 
 
 def _stored_data_query(context):
@@ -39,10 +64,42 @@ def _dropped_form_name(key):
     return parse_filter_key(key)[0]
 
 
-def _partition_form(merged, predicate):
+def _virtual_filter_rules(context, is_endpoint):
+    vparam = virtual_id_parameter(context)
+    if not vparam:
+        return _VirtualFilterRules(False, None, None, [])
+    stored = _stored_data_query(context)
+    if getattr(aq_base(context), "is_virtual", False):
+        has_row = any(_row_index(row) == vparam for row in stored)
+        return _VirtualFilterRules(True, vparam if has_row else None, None, stored)
+    return _VirtualFilterRules(True, None, vparam if is_endpoint else None, stored)
+
+
+def _form_filter_indexes(form):
+    return frozenset(
+        parse_filter_key(key)[0] for key in form if key not in _FILTER_CONTROL_KEYS
+    )
+
+
+def _merge_virtual_data_query(stored, allowed, drop_param=None, form_indexes=()):
+    by_index = {_row_index(r): r for r in allowed}
+    dropped = set(form_indexes) | {drop_param}
+    replaced = [
+        by_index.get(_row_index(r), r)
+        for r in stored
+        if _row_index(r) in by_index or _row_index(r) not in dropped
+    ]
+    stored_indexes = {_row_index(r) for r in stored}
+    return replaced + [r for r in allowed if _row_index(r) not in stored_indexes]
+
+
+def _partition_form(merged, predicate, pinned_param=None):
     form = {}
     dropped = set()
     for key, value in merged.items():
+        if pinned_param and parse_filter_key(key)[0] == pinned_param:
+            dropped.add(pinned_param)
+            continue
         if predicate(key, value):
             form[key] = value
             continue
@@ -59,16 +116,38 @@ def _row_index(row):
     return str(index) if index else None
 
 
-def _partition_data_query(context, body_data_query, allowed_indexes):
+def _partition_data_query(
+    context, body_data_query, allowed_indexes, *, rules=None, form_indexes=()
+):
     allowed = []
     dropped = set()
+    pinned_param = rules.pinned_param if rules else None
+    pinned_rows = (
+        [r for r in rules.stored if _row_index(r) == pinned_param]
+        if pinned_param
+        else ()
+    )
     for row in body_data_query or ():
         index = _row_index(row)
+        if pinned_param and index == pinned_param:
+            if row not in pinned_rows:
+                dropped.add(pinned_param)
+            continue
         if index and index in allowed_indexes:
             allowed.append(row)
             continue
         if index:
             dropped.add(index)
+    if rules and rules.is_virtual_ctx:
+        return (
+            _merge_virtual_data_query(
+                rules.stored,
+                allowed,
+                drop_param=rules.drop_param,
+                form_indexes=form_indexes,
+            ),
+            dropped,
+        )
     return allowed or _stored_data_query(context), dropped
 
 
@@ -118,17 +197,26 @@ def cache_identity(payload):
     }
 
 
-def _canonicalize(context, merged, body_data_query, is_allowed, allowed_indexes):
-    form, dropped_form = _partition_form(merged, is_allowed)
+def _canonicalize(
+    context, merged, body_data_query, is_allowed, allowed_indexes, is_endpoint=False
+):
+    rules = _virtual_filter_rules(context, is_endpoint)
+    form, dropped_form = _partition_form(
+        merged, is_allowed, pinned_param=rules.pinned_param
+    )
     data_query, dropped_rows = _partition_data_query(
-        context, body_data_query, allowed_indexes
+        context,
+        body_data_query,
+        allowed_indexes,
+        rules=rules,
+        form_indexes=_form_filter_indexes(form) if rules.is_virtual_ctx else (),
     )
     return form, data_query, frozenset(dropped_form | dropped_rows)
 
 
-def _canonical_discodata(context, merged, body_data_query):
+def _canonical_discodata(context, merged, body_data_query, is_endpoint=False):
     raw = aq_base(context)
-    declared = set(getParameters(getattr(raw, "parameters", None)) or ())
+    declared = set(effective_parameters(context))
     has_db_version = "DB_VERSION" in (getattr(raw, "sql_query", None) or "")
     form, data_query, dropped = _canonicalize(
         context,
@@ -138,13 +226,14 @@ def _canonical_discodata(context, merged, body_data_query):
             key, value, declared, has_db_version
         ),
         declared,
+        is_endpoint=is_endpoint,
     )
     if has_db_version:
         form["db_version"] = form.get("db_version") or "latest"
     return form, data_query, dropped
 
 
-def _canonical_file(context, merged, body_data_query):
+def _canonical_file(context, merged, body_data_query, is_endpoint=False):
     headers = file_headers(context)
     return _canonicalize(
         context,
@@ -152,6 +241,7 @@ def _canonical_file(context, merged, body_data_query):
         body_data_query,
         lambda key, value: _is_allowed_entry(key, value, headers),
         headers,
+        is_endpoint=is_endpoint,
     )
 
 
@@ -161,12 +251,16 @@ def _merge_forms(query_form=None, body_form=None):
     return merged
 
 
-def canonicalize_request(context, query_form=None, body_form=None, data_query=None):
+def canonicalize_request(
+    context, query_form=None, body_form=None, data_query=None, *, is_endpoint=False
+):
     """Return ``(form, data_query, dropped)`` for execution, cache key, and logging."""
     merged = _merge_forms(query_form, body_form)
     if provider_kind(context) == "connector":
-        return _canonical_discodata(context, merged, data_query)
-    return _canonical_file(context, merged, data_query)
+        return _canonical_discodata(
+            context, merged, data_query, is_endpoint=is_endpoint
+        )
+    return _canonical_file(context, merged, data_query, is_endpoint=is_endpoint)
 
 
 def echo_payload(payload, query_form=None, body_form=None):

@@ -8,8 +8,17 @@ from plone.restapi.deserializer import json_body
 from zope.component import getUtility
 from zope.dottedname.resolve import resolve
 
-from eea.api.dataconnector.filterkeys import getParameters, parse_filter_key
-from eea.api.dataconnector.payload import CONTROL_KEYS, canonicalize_request
+from eea.api.dataconnector.filterkeys import (
+    effective_parameters,
+    effective_required_parameters,
+    getParameters as getParameters,
+    parse_filter_key,
+)
+from eea.api.dataconnector.payload import (
+    CONTROL_KEYS,
+    canonicalize_request,
+    is_endpoint_request,
+)
 
 Row = namedtuple("Row", ["index", "values", "table", "collate"])
 _DISCODATA_CONTROL_KEYS = CONTROL_KEYS | frozenset(("db_version",))
@@ -18,7 +27,11 @@ _DISCODATA_CONTROL_KEYS = CONTROL_KEYS | frozenset(("db_version",))
 def _canonical_request(context, request):
     body = json_body(request)
     form, data_query, _ = canonicalize_request(
-        context, request.form, body.get("form", {}), body.get("data_query")
+        context,
+        request.form,
+        body.get("form", {}),
+        body.get("data_query"),
+        is_endpoint=is_endpoint_request(request),
     )
     return form, data_query
 
@@ -29,18 +42,56 @@ def _filter_rows(form, excluded_keys=CONTROL_KEYS):
     )
 
 
+def buildConditions(context, data_query, parameters=None):
+    """Build mo-sql-parsing WHERE condition dicts for declared rows in ``data_query``."""
+    parameters = effective_parameters(context) if parameters is None else parameters
+    if not parameters or not data_query:
+        return []
+    reg = getUtility(IRegistry)
+    collate = getattr(context, "collate", None)
+    conditions = []
+    for row in data_query:
+        index = row.get("i", None)
+        if index not in parameters:
+            continue
+        operator = row.get("o", None)
+        value = row.get("v", None)
+        table = parameters.get(index)
+        function_path = operator
+        if "eea.api.dataconnector.queryparser" not in operator:
+            function_path = reg["%s.operation" % operator].replace(
+                "plone.app.querystring", "eea.api.dataconnector"
+            )
+        parsed_row = Row(index=index, values=value, table=table, collate=collate)
+        parser = resolve(function_path)
+        condition = parser(parsed_row)
+        if condition:
+            if isinstance(condition, list):
+                condition = {"and": condition}
+            conditions.append(condition)
+    return conditions
+
+
+def require_parsed_sql(parsed):
+    """Ensure parsed SQL is a non-empty dict (reject empty or multi-statement SQL)."""
+    if not parsed or not isinstance(parsed, dict):
+        raise ValueError("Connector has no usable sql_query")
+    return parsed
+
+
 def parseQuery(context, request):
     """parse query"""
-    reg = getUtility(IRegistry)
-    conditions = []
     form, data_query = _canonical_request(context, request)
-    parameters = getParameters(context.parameters)
+    parameters = effective_parameters(context)
     form_data_query = _filter_rows(form, _DISCODATA_CONTROL_KEYS)
     _data_query = mergeLists(data_query, form_data_query)
     db_version = form.get("db_version") or "latest"
-    sql_parsed = getParsedSQLQuery(context, db_version)
-    required_parameters = context.required_parameters
-    collate = context.collate
+    try:
+        sql_parsed = getParsedSQLQuery(context, db_version)
+    except Exception as err:
+        raise ValueError(f"Could not parse connector SQL: {err}") from err
+    sql_parsed = require_parsed_sql(sql_parsed)
+    required_parameters = effective_required_parameters(context)
     # Get indexes
     __data_query = []
     __indexes = []
@@ -58,23 +109,7 @@ def parseQuery(context, request):
     if not hasRequiredParameters(required_parameters, __indexes):
         return None
 
-    for row in __data_query:
-        operator = row.get("o", None)
-        index = row.get("i", None)
-        value = row.get("v", None)
-        table = parameters.get(index) if parameters else None
-        function_path = operator
-        if "eea.api.dataconnector.queryparser" not in operator:
-            function_path = reg["%s.operation" % operator].replace(
-                "plone.app.querystring", "eea.api.dataconnector"
-            )
-        row = Row(index=index, values=value, table=table, collate=collate)
-        parser = resolve(function_path)
-        condition = parser(row)
-        if condition:
-            if isinstance(condition, list):
-                condition = {"and": condition}
-            conditions.append(condition)
+    conditions = buildConditions(context, __data_query, parameters=parameters)
 
     return {
         "query": sql_parsed,
@@ -103,11 +138,14 @@ def combine(str_1, str_2):
 
 def getParsedSQLQuery(context, db_version):
     """get parsed sql query"""
+    sql = (getattr(context, "sql_query", None) or "").strip()
+    if not sql:
+        return None
     return parse(
         re.sub(
             r"\/\*[\s\S]*?\*\/",
             "",
-            context.sql_query.replace("DB_VERSION", db_version),
+            sql.replace("DB_VERSION", db_version),
         )
     )
 
