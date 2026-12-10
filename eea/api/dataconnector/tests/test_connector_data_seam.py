@@ -2433,6 +2433,81 @@ class TestVirtualContainerStoredFilters(ConnectorDataSeamBase):
             resp["data"]["results"]["book_id"], ["BK0001", "BK0002", "BK0008"]
         )
 
+    def test_numeric_vs_string_matching_for_virtual_page_int_column_and_edge_cases(
+        self,
+    ):
+        from eea.api.dataconnector.queryfilter import _matches
+
+        self.assertTrue(_matches(5, "5"))
+        self.assertTrue(_matches("5", 5))
+        self.assertTrue(_matches(5.0, "5"))
+        self.assertTrue(_matches(5.5, "5.5"))
+        self.assertFalse(_matches(5, "05"))
+        self.assertFalse(_matches(5, "5.0"))
+        self.assertFalse(_matches("05", 5))
+        self.assertFalse(_matches("5.0", 5))
+        self.assertFalse(_matches(True, 1))
+        self.assertFalse(_matches(True, "1"))
+        self.assertFalse(_matches(False, "0"))
+        self.assertFalse(_matches(None, "None"))
+        self.assertTrue(_matches(None, [None]))
+        self.assertTrue(_matches(True, [True]))
+
+        parent = ProviderContext(path="/site/species")
+        virtual = _discodata_provider(
+            path="/site/species/1435",
+            data_query=[self._qrow("id_eunis", "1435")],
+            virtual_id_parameter="id_eunis",
+            is_virtual=True,
+            parent=parent,
+        )
+        fake = FakeDiscodata(
+            rows=[
+                {"id_eunis": 1435, "name": "Lynx lynx"},
+                {"id_eunis": 2000, "name": "Canis lupus"},
+            ]
+        )
+        with patch(ADAPTER_POST, side_effect=fake):
+            resp = connector_data_response(virtual, _get_request())
+
+        self.assertEqual(
+            resp["data"]["results"],
+            {"id_eunis": [1435], "name": ["Lynx lynx"]},
+        )
+
+    def test_csv_virtual_page_with_missing_id_column_returns_empty_not_whole_file(self):
+        parent = ProviderContext(path="/site/books")
+        virtual = _file_provider(
+            self._BOOKS_CSV,
+            path="/site/books/BK0001",
+            data_query=[self._qrow("missing_col", "BK0001")],
+            virtual_id_parameter="missing_col",
+            is_virtual=True,
+            parent=parent,
+        )
+        resp = connector_data_response(virtual, _get_request())
+        self.assertEqual(resp["data"]["results"], {})
+
+    def test_dropped_pinned_id_override_is_logged(self):
+        parent = ProviderContext(path="/site/books")
+        virtual = _file_provider(
+            self._BOOKS_CSV,
+            path="/site/books/BK0001",
+            data_query=[self._qrow("book_id", "BK0001")],
+            virtual_id_parameter="book_id",
+            is_virtual=True,
+            parent=parent,
+        )
+        with self.assertLogs("eea.api.dataconnector.payload", level="DEBUG") as logs:
+            connector_data_response(
+                virtual,
+                _post_request(body={"data_query": [self._qrow("book_id", "BK0007")]}),
+            )
+        self.assertTrue(
+            any("book_id" in rec.getMessage() for rec in logs.records),
+            logs.output,
+        )
+
 
 def test_suite():
     """Test suite."""
