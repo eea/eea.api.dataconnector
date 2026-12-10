@@ -1,11 +1,10 @@
 <configure
   xmlns="http://namespaces.zope.org/zope"
   xmlns:i18n="http://namespaces.zope.org/i18n"
-  xmlns:meta="http://namespaces.zope.org/meta"
   i18n_domain="eea"
 >
 
-  <meta:provides feature="eea-dataconnector-virtual-ids" />
+  <include file="meta.zcml" />
   <i18n:registerTranslations directory="locales" />
 
   <adapter
