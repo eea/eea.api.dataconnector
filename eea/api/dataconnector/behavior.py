@@ -3,12 +3,14 @@
 import csv
 import logging
 
+from Acquisition import aq_base
 from plone.app.dexterity.behaviors.metadata import DCFieldProperty, MetadataBase
 from plone.dexterity.interfaces import IDexterityContent
 from zope.component import adapter
 from zope.interface import implementer
 from zope.publisher.interfaces.browser import IBrowserRequest
 
+from eea.api.dataconnector.filterkeys import virtual_id_parameter
 from eea.api.dataconnector.io_csv import iter_csv_rows
 from eea.api.dataconnector.queryfilter import filteredData
 from eea.api.dataconnector.queryparser import computeDataQuery
@@ -88,6 +90,17 @@ class DataProviderForFiles:
             return {"results": {}, "metadata": {}}
 
         form, data_query = computeDataQuery(self.context, self.request)
+        if getattr(aq_base(self.context), "is_virtual", False):
+            vparam = virtual_id_parameter(self.context)
+            if vparam and (
+                vparam not in data[0]
+                or not any(
+                    isinstance(row, dict) and row.get("i") == vparam
+                    for row in data_query
+                )
+            ):
+                return {"results": {}, "metadata": {}}
+
         page = parse_positive_int(form.get("p"))
         nr_of_hits = parse_positive_int(form.get("nrOfHits"))
         if page and nr_of_hits:
