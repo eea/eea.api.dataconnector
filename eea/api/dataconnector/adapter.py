@@ -29,6 +29,7 @@ from eea.api.dataconnector.queryparser import (
     combine,
     getParsedSQLQuery,
     parseQuery,
+    require_parsed_sql,
 )
 from eea.api.dataconnector.queryfilter import filteredData
 from eea.api.dataconnector import breaker
@@ -240,18 +241,41 @@ def _format_distinct_value(raw):
     return str(raw)
 
 
+def _warn_undeclared_filters(context, filters, declared):
+    if not filters:
+        return
+    undeclared = sorted({row["i"] for row in filters if row["i"] not in declared})
+    if undeclared:
+        target = (
+            "/".join(context.getPhysicalPath())
+            if hasattr(context, "getPhysicalPath")
+            else getattr(context, "endpoint_url", "")
+        )
+        logger.warning(
+            "Ignoring undeclared stored filter(s) %s during distinct refresh on %s",
+            ", ".join(undeclared),
+            target,
+        )
+
+
 def _build_distinct_sql(context, column, filters=None):
     try:
         parsed = getParsedSQLQuery(context, "latest")
     except Exception as err:
         raise ValueError(f"Could not parse connector SQL: {err}") from err
+    parsed = require_parsed_sql(parsed)
 
-    if not parsed or not isinstance(parsed, dict):
-        raise ValueError("Connector has no usable sql_query")
+    declared = effective_parameters(context)
+    _warn_undeclared_filters(context, filters, declared)
 
-    conditions = buildConditions(context, filters) if filters else []
     is_select = "select" in parsed or "select_distinct" in parsed
     has_group = "groupby" in parsed or "having" in parsed
+    # Compound queries (e.g. UNION) apply stored filters on the outer derived
+    # table where inner table qualifiers are out of scope.
+    filter_params = declared if is_select else dict.fromkeys(declared, "")
+    conditions = (
+        buildConditions(context, filters, parameters=filter_params) if filters else []
+    )
 
     # Rewrite plain SELECTs in place because wrapping a `SELECT *` join in a
     # derived table fails in SQL Server on duplicate column names; wrap grouped
@@ -265,7 +289,7 @@ def _build_distinct_sql(context, column, filters=None):
             select_items = [raw_select]
         else:
             select_items = []
-        table = effective_parameters(context).get(column) or ""
+        table = declared.get(column) or ""
         col_expr = combine(table, column)
         alias = None
         for item in select_items:
@@ -371,7 +395,7 @@ class DataProviderForConnectors:
         conditions = sql.get("conditions")
         data_query = sql.get("data_query")
         form = sql.get("form")
-        query = sql.get("query")
+        query = require_parsed_sql(sql.get("query"))
 
         _apply_where(query, conditions)
 

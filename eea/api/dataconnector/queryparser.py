@@ -72,6 +72,13 @@ def buildConditions(context, data_query, parameters=None):
     return conditions
 
 
+def require_parsed_sql(parsed):
+    """Ensure parsed SQL is a non-empty dict (reject empty or multi-statement SQL)."""
+    if not parsed or not isinstance(parsed, dict):
+        raise ValueError("Connector has no usable sql_query")
+    return parsed
+
+
 def parseQuery(context, request):
     """parse query"""
     form, data_query = _canonical_request(context, request)
@@ -79,7 +86,11 @@ def parseQuery(context, request):
     form_data_query = _filter_rows(form, _DISCODATA_CONTROL_KEYS)
     _data_query = mergeLists(data_query, form_data_query)
     db_version = form.get("db_version") or "latest"
-    sql_parsed = getParsedSQLQuery(context, db_version)
+    try:
+        sql_parsed = getParsedSQLQuery(context, db_version)
+    except Exception as err:
+        raise ValueError(f"Could not parse connector SQL: {err}") from err
+    sql_parsed = require_parsed_sql(sql_parsed)
     required_parameters = effective_required_parameters(context)
     # Get indexes
     __data_query = []
@@ -127,11 +138,14 @@ def combine(str_1, str_2):
 
 def getParsedSQLQuery(context, db_version):
     """get parsed sql query"""
+    sql = (getattr(context, "sql_query", None) or "").strip()
+    if not sql:
+        return None
     return parse(
         re.sub(
             r"\/\*[\s\S]*?\*\/",
             "",
-            context.sql_query.replace("DB_VERSION", db_version),
+            sql.replace("DB_VERSION", db_version),
         )
     )
 

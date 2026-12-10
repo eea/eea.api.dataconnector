@@ -3,6 +3,13 @@ Changelog
 
 13.1-dev0 - (unreleased)
 ---------------------------
+* Fix: Move the ``eea-dataconnector-virtual-ids`` ZCML feature into
+  ``meta.zcml`` (included from ``configure.zcml``), reject non-dict/empty/
+  multi-statement parsed SQL with ``ValueError`` across connector execution
+  and distinct refresh, use unqualified column names on outer ``UNION``
+  ``WHERE`` filters, and warn on undeclared stored filters during distinct
+  refresh - refs #310349
+  [eea]
 * Fix: Match numeric cells against string candidates via canonical number text
   in ``queryfilter`` (and format integral floats as integers in
   ``distinct_column_values``), return empty results on CSV virtual pages when
