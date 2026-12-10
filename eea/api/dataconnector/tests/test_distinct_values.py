@@ -34,11 +34,13 @@ def _connector(
     sql_query="SELECT * FROM [BISE].[DB_VERSION].[species] WHERE active = 1",
     endpoint_url=ENDPOINT,
     parameters=None,
+    data_query=None,
 ):
     return SimpleNamespace(
         sql_query=sql_query,
         endpoint_url=endpoint_url,
         parameters=list(parameters or []),
+        data_query=data_query,
     )
 
 
@@ -214,15 +216,18 @@ class TestDistinctColumnValues(unittest.TestCase):
 
     def test_missing_sql_or_endpoint_raises_value_error_without_calling_discodata(self):
         with patch(ADAPTER_POST) as mock_post:
-            with self.assertRaises(ValueError):
-                distinct_column_values(_connector(sql_query=""), "id_eunis")
+            for bad_sql in ("", "   ", "SELECT 1; SELECT 2"):
+                with self.assertRaises(ValueError):
+                    distinct_column_values(_connector(sql_query=bad_sql), "id_eunis")
             with self.assertRaises(ValueError):
                 distinct_column_values(_connector(endpoint_url=""), "id_eunis")
-            parsed_none = patch(
-                "eea.api.dataconnector.adapter.getParsedSQLQuery", return_value=None
-            )
-            with parsed_none, self.assertRaises(ValueError):
-                distinct_column_values(_connector(sql_query="SELECT 1"), "id_eunis")
+            for non_dict in (None, [{"select": 1}, {"select": 2}]):
+                parsed_bad = patch(
+                    "eea.api.dataconnector.adapter.getParsedSQLQuery",
+                    return_value=non_dict,
+                )
+                with parsed_bad, self.assertRaises(ValueError):
+                    distinct_column_values(_connector(sql_query="SELECT 1"), "id_eunis")
 
         self.assertEqual(mock_post.call_count, 0)
 
@@ -254,6 +259,74 @@ class TestDistinctColumnValues(unittest.TestCase):
         self.assertIn("GROUP BY id_eunis", queries[0])
         self.assertIn("SELECT DISTINCT id_eunis FROM (", queries[2])
         self.assertIn("HAVING COUNT(*) > 1", queries[2])
+
+    def test_union_with_table_qualified_stored_filter_uses_unqualified_outer_where(
+        self,
+    ):
+        union_ctx = _connector(
+            sql_query=(
+                "SELECT t1.site_code, t1.language FROM sites_a t1 "
+                "UNION SELECT t2.site_code, t2.language FROM sites_b t2"
+            ),
+            parameters=["t1*language"],
+            data_query=[
+                {
+                    "i": "language",
+                    "o": "eea.api.dataconnector.queryparser._equal",
+                    "v": ["English"],
+                }
+            ],
+        )
+        queries = []
+
+        def fake_post(endpoint, data=None, timeout=None):
+            queries.append(data["query"])
+            if data["p"] > 1:
+                return FakeResponse(payload={"results": []})
+            return FakeResponse(payload={"results": [{"site_code": "S1"}]})
+
+        with patch(ADAPTER_POST, side_effect=fake_post), patch(
+            "eea.api.dataconnector.queryparser.getUtility", return_value={}
+        ):
+            self.assertEqual(distinct_column_values(union_ctx, "site_code"), ["S1"])
+
+        outer_clause = queries[0].split("AS _distinct_src", 1)[1]
+        self.assertIn("WHERE language = 'English'", outer_clause)
+        self.assertNotIn("t1.language", outer_clause)
+
+    def test_undeclared_stored_filters_log_warning_during_distinct_refresh(self):
+        ctx = _connector(
+            parameters=["language"],
+            data_query=[
+                {
+                    "i": "language",
+                    "o": "eea.api.dataconnector.queryparser._equal",
+                    "v": ["English"],
+                },
+                {
+                    "i": "region",
+                    "o": "eea.api.dataconnector.queryparser._equal",
+                    "v": ["North"],
+                },
+            ],
+        )
+
+        def fake_post(endpoint, data=None, timeout=None):
+            if data["p"] > 1:
+                return FakeResponse(payload={"results": []})
+            return FakeResponse(payload={"results": [{"id_eunis": "1435"}]})
+
+        post_patch = patch(ADAPTER_POST, side_effect=fake_post)
+        util_patch = patch(
+            "eea.api.dataconnector.queryparser.getUtility", return_value={}
+        )
+        log_cap = self.assertLogs("eea.api.dataconnector.adapter", level="WARNING")
+        with post_patch, util_patch, log_cap as logs:
+            self.assertEqual(distinct_column_values(ctx, "id_eunis"), ["1435"])
+
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("region", logs.records[0].getMessage())
+        self.assertNotIn("language", logs.records[0].getMessage())
 
 
 def test_suite():

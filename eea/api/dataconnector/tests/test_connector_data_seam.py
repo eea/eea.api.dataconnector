@@ -2508,6 +2508,25 @@ class TestVirtualContainerStoredFilters(ConnectorDataSeamBase):
             logs.output,
         )
 
+    def test_whitespace_and_multi_statement_sql_raise_value_error(self):
+        fake = FakeDiscodata(rows=[{"country": "DE"}])
+        for bad_sql in ("   ", "SELECT 1; SELECT 2"):
+            ctx = _discodata_provider(path="/site/bad-sql", sql_query=bad_sql)
+            with patch(ADAPTER_POST, side_effect=fake), self.assertRaises(ValueError):
+                connector_data_response(ctx, _get_request())
+
+        list_ctx = _discodata_provider(path="/site/list-sql", sql_query="SELECT 1")
+        list_parse = patch(
+            "eea.api.dataconnector.queryparser.getParsedSQLQuery",
+            return_value=[{"select": 1}, {"select": 2}],
+        )
+        with patch(ADAPTER_POST, side_effect=fake), list_parse, self.assertRaises(
+            ValueError
+        ):
+            connector_data_response(list_ctx, _get_request())
+
+        self.assertEqual(fake.calls, [])
+
 
 def test_suite():
     """Test suite."""
