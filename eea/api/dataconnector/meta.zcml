@@ -1,0 +1,8 @@
+<configure
+  xmlns="http://namespaces.zope.org/zope"
+  xmlns:meta="http://namespaces.zope.org/meta"
+>
+
+  <meta:provides feature="eea-dataconnector-virtual-ids" />
+
+</configure>
