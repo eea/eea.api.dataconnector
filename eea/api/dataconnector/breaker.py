@@ -60,10 +60,10 @@ def _open_for(store, key):
     return remaining, error, probe is not None
 
 
-def _open_message(label, remaining, probing):
+def _open_message(scope, remaining, probing):
     if probing:
-        return f"Discodata probe in flight on {label}, retry shortly"
-    return f"Discodata circuit open for {label}, retry in {remaining:.1f}s"
+        return f"{scope} probe in flight, retry shortly"
+    return f"{scope} circuit open, retry in {remaining:.1f}s"
 
 
 def _claim(store, key, token):
@@ -117,13 +117,13 @@ def guard(endpoint_url, identity):
     key = _query_key(endpoint_url, identity)
     token = object()
     with _lock:
-        for store, store_key, label in (
-            (_endpoint_circuits, endpoint_url, endpoint_url),
-            (_query_circuits, key, _query_label(endpoint_url)),
+        for store, store_key, scope in (
+            (_endpoint_circuits, endpoint_url, "Discodata"),
+            (_query_circuits, key, "Discodata query"),
         ):
             remaining, error, probing = _open_for(store, store_key)
             if remaining:
-                raise error(_open_message(label, remaining, probing))
+                raise error(_open_message(scope, remaining, probing))
         _claim(_endpoint_circuits, endpoint_url, token)
         _claim(_query_circuits, key, token)
     try:

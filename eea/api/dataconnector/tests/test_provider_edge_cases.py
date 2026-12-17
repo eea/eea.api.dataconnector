@@ -393,9 +393,10 @@ class ProbeHoldTest(ProviderTestBase):
 
         message = str(caught.exception)
         self.assertIn(
-            f"probe in flight on {self.endpoint} query, retry shortly",
+            "Discodata query probe in flight, retry shortly",
             message,
         )
+        self.assertNotIn(self.endpoint, message)
         self.assertNotIn("120", message)
 
 

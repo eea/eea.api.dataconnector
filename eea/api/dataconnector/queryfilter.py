@@ -1,11 +1,47 @@
 """queryfilter module"""
 
+import math
 from collections import namedtuple
 from plone.registry.interfaces import IRegistry
 from zope.component import getUtility
 from zope.dottedname.resolve import resolve
 
 Filter = namedtuple("Filter", ["index", "values"])
+
+
+def _canonical_number_text(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return str(int(value)) if value.is_integer() else repr(value)
+    return None
+
+
+def _scalar_matches(cell, candidate):
+    if cell is None or candidate is None:
+        return cell is None and candidate is None
+    if isinstance(cell, bool) or isinstance(candidate, bool):
+        return type(cell) is type(candidate) and cell == candidate
+    if isinstance(cell, str) and isinstance(candidate, str):
+        return cell == candidate
+    if isinstance(cell, str):
+        num_text = _canonical_number_text(candidate)
+        return num_text is not None and cell == num_text
+    if isinstance(candidate, str):
+        num_text = _canonical_number_text(cell)
+        return num_text is not None and num_text == candidate
+    return cell == candidate
+
+
+def _matches(value, candidates):
+    """Match ``value`` against ``candidates``, comparing numbers via canonical text."""
+    if isinstance(candidates, list):
+        return any(_scalar_matches(value, candidate) for candidate in candidates)
+    return _scalar_matches(value, candidates)
 
 
 def allow(filters, row, keys):
@@ -124,18 +160,14 @@ def _equal(_filter, row):
     """equal"""
     if not _filter.values:
         return True
-    if not isinstance(_filter.values, list):
-        return row[_filter.index] == _filter.values
-    return row[_filter.index] in _filter.values
+    return _matches(row[_filter.index], _filter.values)
 
 
 def _contains(_filter, row):
     """contains"""
     if not _filter.values:
         return True
-    if not isinstance(_filter.values, list):
-        return row[_filter.index] == _filter.values
-    return row[_filter.index] in _filter.values
+    return _matches(row[_filter.index], _filter.values)
 
 
 def _all(_filter, row):

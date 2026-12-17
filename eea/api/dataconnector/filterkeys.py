@@ -2,6 +2,8 @@
 
 import re
 
+from Acquisition import aq_base
+
 FILTER_OPERATORS = (
     "gt",
     "gte",
@@ -51,3 +53,27 @@ def getParameters(params_expression):
         if param:
             parameters[param] = table
     return parameters
+
+
+def virtual_id_parameter(context):
+    """Return ``virtual_id_parameter`` declared on the context, if any."""
+    return getattr(aq_base(context), "virtual_id_parameter", None) or None
+
+
+def effective_parameters(context):
+    """Return declared ``{param: table}`` plus any implicit virtual ID parameter."""
+    parameters = getParameters(getattr(aq_base(context), "parameters", None)) or {}
+    virtual_param = virtual_id_parameter(context)
+    if virtual_param and virtual_param not in parameters:
+        parameters[virtual_param] = ""
+    return parameters
+
+
+def effective_required_parameters(context):
+    """Return required parameters, making ``virtual_id_parameter`` required on virtual pages."""
+    required = list(getattr(aq_base(context), "required_parameters", None) or ())
+    if getattr(aq_base(context), "is_virtual", False):
+        virtual_param = virtual_id_parameter(context)
+        if virtual_param and virtual_param not in required:
+            required.append(virtual_param)
+    return required

@@ -285,6 +285,32 @@ class ConnectorDataResponseTest(unittest.TestCase):
         with self.assertRaises(NotFound):
             connector_data_response(ConnectorContext(), object())
 
+    def test_dataconnector_package_never_imports_virtualpages(self):
+        import ast
+        from pathlib import Path
+
+        import eea.api.dataconnector as pkg
+
+        pkg_root = Path(pkg.__file__).resolve().parent
+        offenders = []
+        for py_file in sorted(pkg_root.rglob("*.py")):
+            if "tests" in py_file.relative_to(pkg_root).parts:
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    names = [node.module or ""]
+                else:
+                    continue
+                for name in names:
+                    if name == "eea.virtualpages" or name.startswith(
+                        "eea.virtualpages."
+                    ):
+                        offenders.append(f"{py_file.name}:{node.lineno}:{name}")
+        self.assertEqual(offenders, [])
+
 
 def test_suite():
     """Test suite."""

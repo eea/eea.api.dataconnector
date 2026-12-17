@@ -275,7 +275,10 @@ class ProviderOutcomeTest(unittest.TestCase):
 
                 if caught is None:
                     self.assertEqual(data["results"], results)
-                    self.assertEqual(data["metadata"], {"readme": README})
+                    expected_meta = {"readme": README}
+                    if name == "sql errors":
+                        expected_meta["discodata_errors"] = True
+                    self.assertEqual(data["metadata"], expected_meta)
                 else:
                     response = HTTPResponse()
                     response.setStatus(type(caught))
@@ -596,7 +599,10 @@ class ErrorsPayloadCacheTest(unittest.TestCase):
                 first = connector(expand=True)["connector-data"]["data"]
                 second = connector(expand=True)["connector-data"]["data"]
 
-        self.assertEqual(first, {"results": {}, "metadata": {"readme": README}})
+        self.assertEqual(
+            first,
+            {"results": {}, "metadata": {"readme": README, "discodata_errors": True}},
+        )
         self.assertEqual(second, first)
         self.assertEqual(post.call_count, 1)
         self.assertIn("bad sql", "\n".join(logs.output))
