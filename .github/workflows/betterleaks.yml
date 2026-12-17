@@ -26,7 +26,7 @@ jobs:
       - name: Run Betterleaks
         id: betterleaks
         continue-on-error: true
-        uses: dortort/betterleaks-action@v0.1.0
+        uses: dortort/betterleaks-action@v0.3.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           scan-mode: dir
