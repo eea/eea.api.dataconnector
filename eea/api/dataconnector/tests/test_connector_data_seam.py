@@ -41,10 +41,14 @@ ADAPTER_POST = "eea.api.dataconnector.adapter.requests.post"
 class ServiceRequest(dict):
     """Minimal browser request double carrying URL form params and JSON body."""
 
-    def __init__(self, form=None, body=None):
+    def __init__(self, form=None, body=None, method="GET"):
         super().__init__()
         self.form = dict(form or {})
+        self.method = method
         self["BODY"] = "" if body is None else json.dumps(body)
+
+    def getHeader(self, name, default=None):
+        return default
 
 
 def _get_request(form=None):
@@ -54,7 +58,7 @@ def _get_request(form=None):
 
 
 def _post_request(body=None, form=None):
-    req = ServiceRequest(form=form, body={} if body is None else body)
+    req = ServiceRequest(form=form, body={} if body is None else body, method="POST")
     alsoProvides(req, IBrowserRequest)
     return req
 
