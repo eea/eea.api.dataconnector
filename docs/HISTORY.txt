@@ -1,7 +1,7 @@
 Changelog
 =========
 
-14.0-dev0 - (unreleased)
+14.0 - (2026-12-17)
 ---------------------------
 * Fix: Move the ``eea-dataconnector-virtual-ids`` ZCML feature into
   ``meta.zcml`` (included from ``configure.zcml``), reject non-dict/empty/
