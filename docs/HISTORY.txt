@@ -1,8 +1,10 @@
 Changelog
 =========
 
-14.1-dev0 - (unreleased)
+15.0-dev0 - (unreleased)
 ---------------------------
+* Breaking: Move Flourish visualization browser views and FTI to ``eea.website.policy``.
+  [jladage, avoinea]
 
 14.0 - (2026-12-17)
 ---------------------------
