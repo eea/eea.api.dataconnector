@@ -14,6 +14,13 @@ The eea.api.dataconnector is a Plone add-on.
 
 Upgrade
 =======
+**15.0 (Breaking)**
+
+- Flourish visualization views (``@@flourish``, ``@@flourish_upload``) and the
+  ``flourish_visualization`` content type were moved to ``eea.website.policy``
+- Sites using ``volto-flourish`` should upgrade to
+  ``eea.website.policy >= 4.7``
+
 **12.0 (Breaking)**
 - Logic for plotly visualization was moved to eea.plotly
 - Install eea.plotly >= 1.x
